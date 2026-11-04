@@ -80,6 +80,9 @@ QRhiGraphicsPipeline * RMaterial::buildPipeline(
     pipeline->setTopology(topology);
     pipeline->setSampleCount(sample_count);
     pipeline->setDepthTest(depth_test);
+    // A translucent surface tests depth against the opaque scene but does
+    // not write it, so its own back faces and the objects drawn after it
+    // still show through.
     pipeline->setDepthWrite(depth_test && depth_write);
     if (0 != depth_bias || 0.0f != slope_scaled_depth_bias)
     {

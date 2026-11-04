@@ -208,6 +208,22 @@ void RScene::setViewPreset(std::string const & name, float aspect)
     m_camera.setUp(up.normalized());
 }
 
+float RScene::visibleHalfHeight() const
+{
+    float distance = (m_camera.position() - m_camera.target()).length();
+    if (distance <= 0.0f)
+    {
+        distance = 2.0f * framingRadius();
+    }
+    float const half_v = FOV_DEGREES * 0.5f * 3.14159265358979323846f / 180.0f;
+    float half_h = distance * std::tan(half_v);
+    if (Projection::Parallel == m_projection && 3 == m_ndim)
+    {
+        half_h *= m_camera.orthoScale();
+    }
+    return half_h;
+}
+
 QMatrix4x4 RScene::viewProjection(QSize pixel_size, QRhi * rhi) const
 {
     QMatrix4x4 clip = (nullptr != rhi) ? rhi->clipSpaceCorrMatrix() : QMatrix4x4();
@@ -234,15 +250,22 @@ QMatrix4x4 RScene::viewProjection(QSize pixel_size, QRhi * rhi) const
     else
     {
         // A 2D box fills the viewport along its tighter side, so a long thin
-        // domain is not shrunk to the circle around it.  Otherwise the
-        // orthographic box is sized around the bounding sphere.  Either is
-        // scaled by the camera's zoom factor.
+        // domain is not shrunk to the circle around it.  A 3D parallel view
+        // spans what the perspective one spans at the target, so the
+        // projection toggle keeps the size.  Otherwise the orthographic box
+        // is sized around the bounding sphere.  Each is scaled by the
+        // camera's zoom factor.
         QVector2D const box = m_camera.fitHalfExtent();
         float half_w = 0.0f;
         float half_h = 0.0f;
         if (2 == m_ndim && box.x() > 0.0f && box.y() > 0.0f)
         {
             half_h = std::max(box.y(), box.x() / aspect) * FILL_MARGIN * m_camera.orthoScale();
+            half_w = half_h * aspect;
+        }
+        else if (3 == m_ndim)
+        {
+            half_h = visibleHalfHeight();
             half_w = half_h * aspect;
         }
         else
