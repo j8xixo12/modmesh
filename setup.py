@@ -71,6 +71,7 @@ def main():
             'solvcon.agent.window',
             'solvcon.apps',
             'solvcon.apps.meshtool',
+            'solvcon.apps.modelview',
             'solvcon.apps.obsrefl',
             'solvcon.apps.shocktube',
             'solvcon.apps.yamanote',
