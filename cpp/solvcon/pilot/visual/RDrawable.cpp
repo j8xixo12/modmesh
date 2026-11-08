@@ -114,6 +114,8 @@ void RDrawable::updateUniform(QRhiResourceUpdateBatch * batch, QMatrix4x4 const 
     QVector4D const aux = auxUniform();
     float const tail[4] = {aux.x(), aux.y(), aux.z(), aux.w()};
     batch->updateDynamicBuffer(m_ubuf.get(), 80, 16, tail);
+    QMatrix4x4 const normal_model(m_model.normalMatrix());
+    batch->updateDynamicBuffer(m_ubuf.get(), 96, 64, normal_model.constData());
 }
 
 void RDrawable::draw(QRhiCommandBuffer * cb)
