@@ -19,6 +19,7 @@ from . import obsrefl
 from . import shocktube
 from . import suspension
 from . import modelview
+from . import golf_r
 
 __all__ = [
     'meshtool',
@@ -26,6 +27,7 @@ __all__ = [
     'shocktube',
     'suspension',
     'modelview',
+    'golf_r',
 ]
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
