@@ -60,6 +60,7 @@ public:
 
     void setColor(QVector4D const & color) { m_color = color; }
     QVector4D color() const { return m_color; }
+    void setSurface(float roughness, float metallic) { m_surface = QVector4D(roughness, metallic, 1.0f, 1.0f); }
 
     /// The model transform applied before the view-projection; identity by
     /// default, so a single object renders where its geometry already sits.
@@ -125,10 +126,10 @@ protected:
 
     /**
      * std140 layout: mat4 mvp, vec4 color, vec4 aux (auxUniform(): the light
-     * direction by default), mat4 normalModel. Shaders other than the lit ones
-     * use only the leading members of the shared buffer.
+     * direction by default), mat4 normalModel, vec4 surface. Shaders other
+     * than the lit ones use only the leading members of the shared buffer.
      */
-    static constexpr int UBUF_SIZE = 64 + 16 + 16 + 64;
+    static constexpr int UBUF_SIZE = 64 + 16 + 16 + 64 + 16;
 
     /// The shader variant this drawable renders with.
     virtual RMaterial::Kind materialKind() const = 0;
@@ -165,6 +166,7 @@ protected:
         std::vector<QRhiShaderResourceBinding> & bindings);
 
     QVector4D m_color{1.0f, 1.0f, 1.0f, 1.0f};
+    QVector4D m_surface{0.6f, 0.0f, 1.0f, 0.0f};
     QVector3D m_light_dir{0.0f, 0.0f, 1.0f};
     QSize m_viewport; ///< Render target size in pixels.
     float m_device_pixel_ratio = 1.0f; ///< Pixels per logical pixel.
