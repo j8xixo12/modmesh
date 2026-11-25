@@ -151,13 +151,16 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         rack = np.asarray(rack, dtype='float64')
         if rack.shape != time.shape:
             raise ValueError("replay: one rack travel for each time")
-        # The table holds its last value past the end (a step may look
-        # ahead).
+        # The rack holds its last value past the end (a step may look
+        # ahead).  A spline, not a table of straight segments: the
+        # acceleration of a table is zero, so the rack of the acceleration
+        # level constraint lags its samples and overshoots them (8 percent
+        # of a 1 Hz sine sampled at 100 Hz).
         rel = time - time[0]
         stamps = [float(v) for v in rel] + [float(rel[-1]) + 1.0]
         table = [float(v) for v in rack] + [float(rack[-1])]
-        steer = (mbs.DriveFunction.table(stamps, table),
-                 mbs.DriveFunction.table(stamps, [-v for v in table]))
+        steer = (mbs.DriveFunction.spline(stamps, table),
+                 mbs.DriveFunction.spline(stamps, [-v for v in table]))
     s, h = car.build(mbs, vm, 0.0, gravity,
                      side_forces={name: 0.0 for name in car.CORNERS},
                      steer_func=steer,

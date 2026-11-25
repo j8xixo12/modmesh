@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from solvcon.apps.golf_r import kn5
+from solvcon.apps.suspension import _kn5 as kn5
 
 
 def text(value):

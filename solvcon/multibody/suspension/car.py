@@ -203,10 +203,13 @@ class VehicleModel(object):
         self.cg_height = data["cg_height"] * MM
         self.sprung_inertia = data.get("sprung_inertia",
                                        [500.0, 2000.0, 2200.0])
-        #: Rack travel (m) per radian of the steering wheel, or None.
-        self.rack_ratio = None
-        if data.get("rack_ratio") is not None:
-            self.rack_ratio = math.degrees(float(data["rack_ratio"]) * MM)
+        #: The overall steering ratio (steering wheel angle per mean front
+        #: wheel angle), or None.
+        self.steer_ratio = None
+        if data.get("steer_ratio") is not None:
+            self.steer_ratio = float(data["steer_ratio"])
+            if not self.steer_ratio > 0.0:
+                raise ValueError("steer_ratio must be positive")
         tire = data.get("tire", {})
         self.relaxation_length = float(tire.get("relaxation_length", 0.0))
         static = [0.5 * w for w in axle_loads(self)]

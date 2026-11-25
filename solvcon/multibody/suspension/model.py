@@ -202,6 +202,9 @@ class CornerModel:
         w = data["wheel"]
         self.wheel_radius = w["radius"] * MM
         self.spin_axis = np.array(w["spin_axis"], float)
+        if not float(np.linalg.norm(self.spin_axis)) > 0.0:
+            raise ValueError(f"model '{self.name}': the wheel spin axis has "
+                             "no direction")
         self.hp = {"wheel_center": np.array(w["center"]) * MM}
         self.links = {}
         for name, link in data.get("links", {}).items():
@@ -210,6 +213,9 @@ class CornerModel:
             self.hp[name + "_outer"] = np.array(link["upright"]) * MM
             self.links[name] = (inner_key, name + "_inner", name + "_outer")
         self.upright_mass = data["upright"]["mass"]
+        if not self.upright_mass > 0.0:
+            raise ValueError(f"model '{self.name}': the upright mass must "
+                             "be positive")
         self.upright_inertia = list(data["upright"]["inertia"])
         # Wishbones as rigid arm bodies (a revolute about the two inner
         # pivots, a ball joint at the upright): needed when a pushrod or

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .suspension_candidate import (car_name, cg_height, candidate, read_ini,
-                                   tyre_section)
-from .tire import ac_tire
+from ._ac_corner import (car_name, cg_height, candidate, read_ini,
+                         tyre_section)
+from ._ac_tire import ac_tire
 
 GRAVITY = 9.81
 #: Rack body mass (kg) of each front corner (assumed).
@@ -18,7 +18,7 @@ RACK_MASS = 1.5
 
 def tire_data(data_dir):
     """The vehicle tire block from ``tyres.ini`` (AC tyre model v10): the
-    Magic Formula of :func:`.tire.ac_tire` per axle and the relaxation
+    Magic Formula of :func:`._ac_tire.ac_tire` per axle and the relaxation
     length (the mean of the axles when they differ).
 
     :return: the ``tire`` block of a vehicle model and the assumptions of
@@ -53,8 +53,8 @@ def vehicle_data(data_dir):
       (m): I = m (a^2 + b^2) / 12.
 
     :return: vehicle model data (mm, kg) with ``assumptions``; with the
-        steering ratios of ``car.ini`` also ``rack_ratio`` (mm of rack
-        travel per degree of the steering wheel)
+        ``STEER_RATIO`` of ``car.ini`` also ``steer_ratio`` (steering wheel
+        angle per front wheel angle)
     :rtype: dict
     """
     data_dir = Path(data_dir)
@@ -75,12 +75,10 @@ def vehicle_data(data_dir):
     steering = {}
     ini = read_ini(data_dir / 'car.ini')
     controls = ini['CONTROLS'] if ini.has_section('CONTROLS') else {}
-    if 'STEER_RATIO' in controls and 'LINEAR_STEER_ROD_RATIO' in controls:
-        # AC: the rod moves LINEAR_STEER_ROD_RATIO m per degree of
-        # (steering wheel angle / STEER_RATIO).
-        steering['rack_ratio'] = (
-            1000.0 * float(controls['LINEAR_STEER_ROD_RATIO'])
-            / float(controls['STEER_RATIO']))
+    if 'STEER_RATIO' in controls:
+        # The rod travel of LINEAR_STEER_ROD_RATIO is left out: the linkage
+        # of the model gives the rack travel of a wheel angle.
+        steering['steer_ratio'] = float(controls['STEER_RATIO'])
     return {
         **steering,
         'name': f'{car_name(data_dir)} (AC data)',
@@ -100,6 +98,34 @@ def vehicle_data(data_dir):
             f'{RACK_MASS} kg rack body per front corner',
         ] + tire_notes,
     }
+
+
+def shares(data_dir):
+    """The drive and the brake split of the AC car data.
+
+    ``drivetrain.ini`` [AWD] FRONT_SHARE is the front share of the drive
+    torque in percent; ``brakes.ini`` [DATA] FRONT_SHARE is the front
+    brake share.  The AC centre coupling controllers are not modelled: the
+    split is fixed.
+
+    :return: ``front_drive_share`` and ``front_brake_share`` (0 to 1) of
+        the files and keys present
+    :rtype: dict
+    :raises ValueError: for a share outside 0 to 1
+    """
+    out = {}
+    for name, fname, section, scale in (
+            ('front_drive_share', 'drivetrain.ini', 'AWD', 0.01),
+            ('front_brake_share', 'brakes.ini', 'DATA', 1.0)):
+        path = Path(data_dir) / fname
+        if not path.exists():
+            continue
+        cfg = read_ini(path)
+        if cfg.has_option(section, 'FRONT_SHARE'):
+            out[name] = scale * float(cfg[section]['FRONT_SHARE'])
+            if not 0.0 <= out[name] <= 1.0:
+                raise ValueError(f'{name} must be between 0 and 1')
+    return out
 
 
 def vehicle_model(data_dir):

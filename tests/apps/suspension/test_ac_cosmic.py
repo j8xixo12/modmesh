@@ -23,8 +23,8 @@ from pathlib import Path
 import numpy as np
 
 from solvcon import multibody
-from solvcon.apps.golf_r import suspension_candidate as sc
-from solvcon.apps.golf_r import vehicle_candidate as vc
+from solvcon.apps.suspension import _ac_corner as sc
+from solvcon.apps.suspension import _ac_vehicle as vc
 from solvcon.multibody.suspension import kc
 from solvcon.multibody.suspension.model import CornerModel, damper_table
 

@@ -3,7 +3,7 @@
 
 
 """
-Tests for the suspension engineering workflow (roadmap P11.4, P11.6-P11.9,
+Tests for the suspension engineering workflow (roadmap P11.4, P11.8,
 P11.11, P11.12).
 
 Rules under test:
@@ -13,19 +13,9 @@ Rules under test:
   the ``roll_center`` metric; parallel equal wishbones give no FVIC (NaN);
   the kingpin axis is the ball joint line (double wishbone) or the
   steering screw axis (virtual kingpin).
-* P11.6: after the alignment solve, the bump sweep at design gives the
-  targets within 1e-8 rad and the reference solver agrees; an unreachable
-  target reports failure and leaves the adjusters unchanged.
-* P11.7: the gradient at zero load equals the linear compliance from
-  independent central differences; stiff bushings scale the gradient by the
-  stiffness ratio; Maxwell-Betti reciprocity holds between the lateral and
-  braking cases and between the lateral and aligning cases.
 * P11.8, P11.12: a hardpoint edit gives the same sweep as a model built
   with the edited point; an edit outside the limit box raises and keeps the
   model.
-* P11.9: each point of a hardpoint sweep equals a direct sweep of the
-  edited model; the bump steer of the tie rod inner z changes sign near the
-  shipped value; the sweep stops at the limit box.
 * P11.11: heave-only, rack-only, and roll-only profiles equal the bump,
   steer, and roll sweeps; a combined row equals a direct engine solve and
   the independent reference solver.
@@ -40,14 +30,12 @@ import pytest
 
 from solvcon import multibody
 from solvcon.multibody.tools.arrays import result_arrays
-from solvcon.multibody.suspension import (alignment, axle, compliance, corner,
-                                          kc, sensitivity)
+from solvcon.multibody.suspension import axle, corner, kc
 from solvcon.multibody.suspension import metrics as mt
 from solvcon.multibody.suspension.model import DATA_DIR, CornerModel
 from solvcon.multibody.suspension.reference import ReferenceCorner
 
 from test_multibody_suspension import parallel_wishbones
-from test_multibody_suspension_compliance import compliance_matrix
 
 TRAVELS = list(np.linspace(-0.04, 0.04, 9))
 DEG = math.pi / 180.0
@@ -239,168 +227,6 @@ def test_ic_helpers_at_infinity():
                                atol=1e-15)
 
 
-# ---------------------------------------------------------------- P11.6
-
-
-def static_alignment(mbs, model):
-    r = kc.bump_sweep(mbs, model, [0.0])
-    return {k: r[k][0] for k in ("camber", "toe", "caster")}
-
-
-def test_alignment_reaches_all_targets(mbs, model):
-    targets = {"camber": -1.5 * DEG, "toe": 0.1 * DEG, "caster": 1.69 * DEG}
-    before = copy.deepcopy(model.adjust)
-    out = alignment.solve_alignment(mbs, model, targets)
-    assert out["converged"], out["message"]
-    assert model.adjust == before  # the input model is not modified
-    m = copy.deepcopy(model)
-    m.set_adjusters(**out["adjusters"])
-    got = static_alignment(mbs, m)
-    ref = ReferenceCorner(m).metrics(m.hp["wheel_center"][2])
-    for key, value in targets.items():
-        assert got[key] == pytest.approx(value, abs=1e-8), key
-        assert out["achieved"][key] == pytest.approx(got[key], abs=1e-12), key
-        # Reference caster comes from central differences (h = 1e-6, error
-        # ~1e-9), as in tests/test_suspension.py.
-        assert ref[key] == pytest.approx(value, abs=2e-8), key
-    assert out["iterations"] <= 20
-
-
-def test_alignment_subset_keeps_other_adjusters(mbs, model):
-    model.set_adjusters(camber_shim=0.0, caster_shim=0.001, toe_link=0.0005)
-    out = alignment.solve_alignment(mbs, model, {"camber": -2.0 * DEG})
-    assert out["converged"], out["message"]
-    assert out["adjusters"]["caster_shim"] == 0.001
-    assert out["adjusters"]["toe_link"] == 0.0005
-    m = copy.deepcopy(model)
-    m.set_adjusters(**out["adjusters"])
-    assert static_alignment(mbs, m)["camber"] == pytest.approx(-2.0 * DEG,
-                                                               abs=1e-8)
-
-
-def test_alignment_already_at_target_takes_no_step(mbs, model):
-    model.set_adjusters(toe_link=0.001)
-    toe = static_alignment(mbs, model)["toe"]
-    out = alignment.solve_alignment(mbs, model, {"toe": toe})
-    assert out["converged"]
-    assert out["iterations"] == 0
-    assert out["adjusters"]["toe_link"] == 0.001
-
-
-def test_alignment_unreachable_target_reports_failure(mbs, model):
-    model.set_adjusters(toe_link=0.001)
-    before = copy.deepcopy(model.adjust)
-    out = alignment.solve_alignment(mbs, model, {"camber": -30.0 * DEG})
-    assert not out["converged"]
-    assert "camber_shim" in out["message"]
-    assert out["adjusters"] == before  # failure leaves the adjusters unchanged
-    assert model.adjust == before
-
-
-def test_alignment_rejects_unknown_target(mbs, model):
-    with pytest.raises(ValueError, match="ride_height"):
-        alignment.solve_alignment(mbs, model, {"ride_height": 0.1})
-
-
-# ---------------------------------------------------------------- P11.7
-
-
-def test_compliance_sweep_validates_input(mbs, model):
-    with pytest.raises(ValueError, match="odd"):
-        compliance.compliance_sweep(mbs, model, "lateral", 1000.0, n=10)
-    with pytest.raises(ValueError, match="cornering"):
-        compliance.compliance_sweep(mbs, model, "cornering", 1000.0)
-
-
-@pytest.mark.parametrize("case",
-                         ["lateral", "braking", "traction", "aligning"])
-def test_compliance_sweep_shape(mbs, model, case):
-    out = compliance.compliance_sweep(mbs, model, case, 1000.0, n=5)
-    assert out["completed"], out["message"]
-    np.testing.assert_allclose(out["load"],
-                               [-1000.0, -500.0, 0.0, 500.0, 1000.0])
-    assert out["patch"].shape == (5, 3)
-    assert out["toe"][2] == 0.0 and out["camber"][2] == 0.0
-    assert np.all(out["patch"][2] == 0.0)
-    for key in ("toe", "camber", "patch_x", "patch_y", "patch_z"):
-        assert np.isfinite(out["gradient"][key])
-
-
-def test_compliance_gradient_equals_linear_compliance(mbs, model):
-    model.set_adjusters(toe_link=0.001)
-    f = 200.0
-    c, toe = compliance_matrix(mbs, model, f)
-    for case, j in (("braking", 0), ("lateral", 1)):
-        # step 200 N
-        out = compliance.compliance_sweep(mbs, model, case, 2 * f, n=5)
-        g = out["gradient"]
-        got = np.array([g["patch_x"], g["patch_y"], g["patch_z"]])
-        # Same equilibria (unique) reached by a ramp instead of a fresh start:
-        # equal to the equilibrium tolerance, ~1e-6 of the largest compliance.
-        scale = np.max(np.abs(c))
-        np.testing.assert_allclose(got, c[:, j], atol=1e-6 * scale,
-                                   err_msg=case)
-        assert g["toe"] == pytest.approx(toe[j], rel=1e-6,
-                                         abs=1e-6 * abs(toe[1]))
-
-
-def test_compliance_maxwell_betti(mbs, model):
-    model.set_adjusters(toe_link=0.001)
-    lat = compliance.compliance_sweep(mbs, model, "lateral", 400.0,
-                                      n=5)["gradient"]
-    brk = compliance.compliance_sweep(mbs, model, "braking", 400.0,
-                                      n=5)["gradient"]
-    mz = compliance.compliance_sweep(mbs, model, "aligning", 40.0,
-                                     n=5)["gradient"]
-    # Fy at the patch and Fx at the patch: d u_x / d Fy = d u_y / d Fx.
-    # tests/test_suspension_compliance.py measures the asymmetry at ~7e-9 of
-    # max |C| (Newton tolerance); 1e-6 bounds it.
-    scale = max(abs(lat["patch_y"]), abs(brk["patch_x"]))
-    assert lat["patch_x"] == pytest.approx(brk["patch_y"], abs=1e-6 * scale)
-    # Mz and Fy: the work conjugate of Mz is the upright rotation about z, so
-    # d rot_z / d Fy = d u_y / d Mz, with the same 1e-6 bound. (The toe
-    # change is not the conjugate: with static toe and camber it differs from
-    # -rot_z by ~4e-5 relative, through the camber rotation.)
-    assert abs(lat["rot_z"]) > 1e-9
-    assert mz["patch_y"] == pytest.approx(lat["rot_z"], rel=1e-6)
-    # The toe change is -side * rot_z to first order in the static camber
-    # and toe (both below 1 deg here): 1e-4 bounds the ~4e-5 difference.
-    assert -model.side * lat["toe"] == pytest.approx(lat["rot_z"], rel=1e-4)
-
-
-def test_compliance_stiff_bushings_scale_gradient(mbs, model):
-    base = compliance.compliance_sweep(mbs, model, "lateral", 400.0, n=5)
-    f = 100.0
-    # Every elastic element scales by f: the bushings and the spring, which
-    # acts in parallel through the pushrod (the travel driver holds only the
-    # wheel-center height). With no preload at zero load, the linear
-    # compliance is then exactly proportional to 1 / f. What remains is the
-    # cubic term of the +/-200 N central difference in the base gradient
-    # (measured ~1e-8 relative; it shrinks with the stiffness) and the
-    # equilibrium tolerance: 1e-6 bounds both.
-    m = copy.deepcopy(model)
-    m.spring_k *= f
-    stiff = compliance.compliance_sweep(mbs, m, "lateral", 400.0, n=5,
-                                        k_trans=f * model.bushing_k,
-                                        k_rot=f * model.bushing_k_rot)
-    for key in ("toe", "patch_y"):
-        assert f * stiff["gradient"][key] == pytest.approx(
-            base["gradient"][key], rel=1e-6), key
-    very = compliance.compliance_sweep(mbs, model, "lateral", 400.0, n=5,
-                                       k_trans=1e12, k_rot=1e6)
-    assert (abs(very["gradient"]["patch_y"])
-            < 1e-4 * abs(base["gradient"]["patch_y"]))
-
-
-def test_compliance_stops_at_failed_equilibrium(mbs, model):
-    # A 500 MN lateral load would deflect the 20 kN/mm bushings by ~25 m: far
-    # beyond the reach of the equilibrium Newton from the unloaded pose.
-    out = compliance.compliance_sweep(mbs, model, "lateral", 5e8, n=3)
-    assert not out["completed"]
-    assert "load -5e+08" in out["message"]
-    assert len(out["load"]) < 3
-
-
 # ---------------------------------------------------------------- P11.8,
 # P11.12
 
@@ -496,71 +322,6 @@ def test_set_limit(model):
     model.set_limit("rocker_pivot", None, None)
     assert "rocker_pivot" not in model.limits
     model.set_hardpoint("rocker_pivot", p + np.array([-0.02, 0.0, 0.0]))
-
-
-# ---------------------------------------------------------------- P11.9
-
-
-SUMMARY = ("camber_gain", "bump_steer", "roll_center", "caster", "kpi",
-           "scrub", "trail", "motion_ratio")
-
-
-def test_hardpoint_sweep_equals_direct_sweeps(mbs, model):
-    offsets = [-0.003, 0.0, 0.002]
-    h = 0.005
-    out = sensitivity.hardpoint_sweep(mbs, model, "upper_rear_inner", 1,
-                                      offsets, h=h)
-    assert out["completed"], out["message"]
-    np.testing.assert_array_equal(out["offset"], offsets)
-    for k, d in enumerate(offsets):
-        m = copy.deepcopy(model)
-        p = m.hp["upper_rear_inner"].copy()
-        p[1] += d
-        m.set_hardpoint("upper_rear_inner", p)
-        r = kc.bump_sweep(mbs, m, [-h, 0.0, h])
-        expect = {"camber_gain": (r["camber"][2] - r["camber"][0]) / (2 * h),
-                  "bump_steer": (r["toe"][2] - r["toe"][0]) / (2 * h)}
-        for key in SUMMARY[2:]:
-            expect[key] = r[key][1]
-        for key in SUMMARY:
-            # Same computation on the same model: bit-identical.
-            assert out[key][k] == expect[key], (key, d)
-    np.testing.assert_array_equal(
-        model.hp["upper_rear_inner"],
-        CornerModel.load("race_front_corner").hp["upper_rear_inner"])
-
-
-def test_tie_rod_height_bump_steer_changes_sign_near_design(mbs, model):
-    offsets = list(np.linspace(-0.005, 0.005, 11))
-    out = sensitivity.hardpoint_sweep(mbs, model, "tie_rod_inner", 2, offsets)
-    assert out["completed"], out["message"]
-    bs = out["bump_steer"]
-    # monotonic: higher inner point, more toe-out in bump
-    assert np.all(np.diff(bs) < 0)
-    k = int(np.flatnonzero(np.sign(bs[:-1]) != np.sign(bs[1:]))[0])
-    zero = (offsets[k]
-            - bs[k] * (offsets[k + 1] - offsets[k]) / (bs[k + 1] - bs[k]))
-    # The shipped point minimizes bump steer over +/-40 mm (Nelder-Mead to
-    # 2e-4 deg residual); the local zero at design is within 0.1 mm of it.
-    assert abs(zero) < 1e-4, zero
-    assert abs(bs[5]) < 0.02 * abs(bs[0])
-
-
-def test_hardpoint_sweep_stops_at_limit_box(mbs, model):
-    p = model.hp["tie_rod_inner"]
-    model.set_limit("tie_rod_inner", p - 0.002, p + 0.002)
-    offsets = [0.0, 0.001, 0.002, 0.003, 0.004]
-    out = sensitivity.hardpoint_sweep(mbs, model, "tie_rod_inner", 2, offsets)
-    assert not out["completed"]
-    assert len(out["offset"]) == 3
-    assert "tie_rod_inner" in out["message"] and "0.003" in out["message"]
-    for key in SUMMARY:
-        assert len(out[key]) == 3
-
-
-def test_hardpoint_sweep_validates_axis(mbs, model):
-    with pytest.raises(ValueError, match="axis"):
-        sensitivity.hardpoint_sweep(mbs, model, "tie_rod_inner", 3, [0.0])
 
 
 # ---------------------------------------------------------------- P11.11

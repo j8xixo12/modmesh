@@ -308,6 +308,7 @@ class CornerView(object):
         self._grid_ends = []
         self._geometries = []
         self._shell = None
+        self.body_visible = True
         self._last_pose = None
         self._last_states = {}
         self._palette_key = None
@@ -1084,6 +1085,12 @@ class CornerView(object):
         for pane in self.panes:
             self._build_shell(pane)
 
+    def set_body_visible(self, visible):
+        self.body_visible = bool(visible)
+        for pane in self.panes:
+            pane.widget.setObjectVisible(self.SHELL, self.body_visible)
+            pane.widget.setObjectVisible('vehicle_body', self.body_visible)
+
     def _build_shell(self, pane):
         if self.widget is None or pane.shell is self._shell:
             return
@@ -1103,6 +1110,7 @@ class CornerView(object):
             pane.widget.setObjectColor(self.SHELL, *color)
             pane.widget.setObjectOpacity(self.SHELL, opacity)
             pane.widget.setObjectMaterial(self.SHELL, 0.4, 0.2)
+            pane.widget.setObjectVisible(self.SHELL, self.body_visible)
         pane.set_state(before)
 
     def _build_meshes(self, panes):
@@ -1311,6 +1319,8 @@ class CornerView(object):
             for name, color in OVERLAYS.items():
                 widget.setObjectSegments(name, _points(overlays.get(name, [])),
                                          *self._line_color(color))
+                if name == 'vehicle_body':
+                    widget.setObjectVisible(name, self.body_visible)
             # The widget reframes when a pose grows the framing box, which
             # resets its camera; keep the camera the user had.
             if not nav.same_state(before, pane.state()):
