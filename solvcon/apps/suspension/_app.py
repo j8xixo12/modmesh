@@ -233,6 +233,7 @@ class SuspensionApp(base.PilotFeature):
                     'vehicle_input_changed': self.on_vehicle_input_changed,
                     'log_open': self.on_log_open,
                     'log_replay': self.on_log_replay,
+                    'vehicle_body': self.view.set_body_visible,
                     'handling': self.on_handling,
                     'vehicle_reference': self.on_vehicle_reference,
                     'longitudinal': self.on_longitudinal,
@@ -1005,11 +1006,12 @@ class SuspensionApp(base.PilotFeature):
             out = outs[0]
             tab = self.analysis.vehicle
             if out['completed']:
-                tab.show_replay(out)
                 self.set_animation('vehicle', self._vehicle_frames(
                     [(f"log replay t = {t:.2f} s", p)
                      for t, p in zip(out['pose_times'], out['poses'])],
                     out['models']), index=0)
+                tab.show_replay(out)
+                tab.sync_replay_cursor(0)
             else:
                 tab.status.setText(f"failed: {out['message']}")
 
@@ -1239,6 +1241,8 @@ class SuspensionApp(base.PilotFeature):
     def set_animation(self, key, frames, index=None):
         """Keep the 3D frames of a tab and show one (the last by
         default)."""
+        if key == 'vehicle':
+            self.analysis.vehicle.clear_timeline()
         show_frame = (key != 'vehicle' or not self.background
                       or self.analysis.tabs.currentWidget().widget()
                       is self.analysis.vehicle)
@@ -1267,6 +1271,8 @@ class SuspensionApp(base.PilotFeature):
                          else None)
         self._bar(key).label.setText(f"{label} ({index + 1} of "
                                      f"{len(frames)})")
+        if key == 'vehicle':
+            self.analysis.vehicle.sync_replay_cursor(index)
 
     def on_animate(self, key, on):
         if on and self.animations.get(key):
@@ -1293,7 +1299,9 @@ class SuspensionApp(base.PilotFeature):
             self.anim_timer.stop()
             return
         # Loop: the slider drives the frame.
-        bar.slider.setValue((bar.slider.value() + 1) % count)
+        lo, hi = bar.slider.minimum(), bar.slider.maximum()
+        bar.slider.setValue(lo if bar.slider.value() >= hi
+                            else bar.slider.value() + 1)
 
     def _vehicle_frames(self, items, models):
         """Frames of vehicle poses: ``items`` of (label, vehicle pose).

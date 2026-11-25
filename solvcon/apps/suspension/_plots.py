@@ -17,7 +17,7 @@ import math
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 
 from ... import pilot
@@ -178,5 +178,74 @@ class KCPlot(visual.LinePlotWidget):
             painter.setBrush(color)
             painter.drawEllipse(QPointF(to_screen(self.cursor, value)),
                                 3.5, 3.5)
+
+
+class ReplayPlot(KCPlot):
+    selected = Signal(float, float)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.selection_enabled = False
+        self.interval = None
+        self._selection_start = None
+        self.setToolTip("Drag to select a replay interval; click to seek. "
+                        "Shift+drag to pan; wheel to zoom.")
+
+    def mousePressEvent(self, event):
+        if (self.selection_enabled and self.limits() is not None
+                and event.button() == Qt.LeftButton
+                and not event.modifiers() & Qt.ShiftModifier
+                and self._lineplot_rect().contains(
+                    event.position().toPoint())):
+            self._selection_start = self._to_data(event.position())[0]
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._selection_start is None:
+            super().mouseMoveEvent(event)
+            return
+        end = self._to_data(event.position())[0]
+        self.interval = tuple(sorted((self._selection_start, end)))
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._selection_start is None or event.button() != Qt.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        start = self._selection_start
+        self._selection_start = None
+        end = self._to_data(event.position())[0]
+        self.selected.emit(*sorted((start, end)))
+        event.accept()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.limits() is None:
+            return
+        rect = self._lineplot_rect()
+        mapper = self._mapper(rect)
+        painter = QPainter(self)
+        painter.setClipRect(rect)
+        if self.interval is not None:
+            left, right = [mapper(t, self.limits().ymin).x()
+                           for t in self.interval]
+            painter.fillRect(
+                QRectF(left, rect.top(), right - left, rect.height()),
+                QColor(70, 150, 230, 45))
+        if self.cursor is not None:
+            x = mapper(self.cursor, self.limits().ymin).x()
+            painter.setPen(QPen(self.palette().highlight().color(), 2))
+            painter.drawLine(QPointF(x, rect.top()),
+                             QPointF(x, rect.bottom()))
+            label_rect = rect.adjusted(6, 4, -6, -4)
+            label_rect.setWidth(110)
+            label_rect.setHeight(self.fontMetrics().height() + 4)
+            painter.fillRect(label_rect, self.palette().window())
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(label_rect, Qt.AlignVCenter | Qt.AlignLeft,
+                             f"t = {self.cursor:.2f} s")
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

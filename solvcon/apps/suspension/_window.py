@@ -1011,6 +1011,11 @@ class VehicleTab(QWidget):
         layout.addWidget(self.notes)
         self.replay = ReplayBar('vehicle', handlers)
         layout.addWidget(self.replay)
+        self.body_visible = QCheckBox("Show car body")
+        self.body_visible.setChecked(True)
+        self.body_visible.toggled.connect(handlers['vehicle_body'])
+        self.replay.layout().addWidget(self.body_visible)
+        self.pose_times = []
         self.tasks = QTabWidget()
         task_layouts = []
         for title in ("Setup", "Handling", "Braking / traction", "Log replay"):
@@ -1093,12 +1098,13 @@ class VehicleTab(QWidget):
             "Leave the tire deflection out: the wheels stay on the road at "
             "their radius, so the body moves on the springs, the bars, "
             "and the linkage alone.")
-        self.log_run = _button("Replay", lambda: handlers['log_replay'](
-            self.vehicle.currentData(), self.log_path,
-            self.log_start.value(), self.log_length.value(),
-            *self.gyro_mount(), self.bias.value() / 100.0,
-            self.drive.currentData(), self.setups(),
-            self.rigid_tire.isChecked()))
+        self.log_run = _button(
+            "Calculate motion", lambda: handlers['log_replay'](
+                self.vehicle.currentData(), self.log_path,
+                self.log_start.value(), self.log_length.value(),
+                *self.gyro_mount(), self.bias.value() / 100.0,
+                self.drive.currentData(), self.setups(),
+                self.rigid_tire.isChecked()))
         self.log_run.setEnabled(False)
         for widget in (self.log_label, self.log_open, QLabel("from"),
                        self.log_start, QLabel("for"), self.log_length):
@@ -1140,11 +1146,20 @@ class VehicleTab(QWidget):
         plots.addWidget(self.yaw_plot, 1, 1)
         handling.addLayout(plots, 1)
         braking.addWidget(self.brake_plot, 1)
-        self.replay_rate_plot = _plots.KCPlot(
+        self.replay_rate_plot = _plots.ReplayPlot(
             "Log replay: body rates, model and log", "Time [s]", "deg/s")
-        self.replay_angle_plot = _plots.KCPlot(
+        self.replay_angle_plot = _plots.ReplayPlot(
             "Log replay: body motion of the model", "Time [s]",
             "deg, mm, g")
+        self.interval_label = QLabel(
+            "Drag on either plot to select replay time.")
+        self.full_replay = _button("Full interval", self.clear_interval)
+        interval_row = QHBoxLayout()
+        interval_row.addWidget(self.interval_label, 1)
+        interval_row.addWidget(self.full_replay)
+        replay.addLayout(interval_row)
+        for plot in (self.replay_rate_plot, self.replay_angle_plot):
+            plot.selected.connect(self.select_interval)
         replay.addWidget(self.replay_rate_plot, 1)
         replay.addWidget(self.replay_angle_plot, 1)
         #: The handling result the plot compares with (dashed).
@@ -1205,6 +1220,10 @@ class VehicleTab(QWidget):
         self.log_run.setEnabled(bool(path))
 
     def show_replay(self, out):
+        self.pose_times = list(out['pose_times'])
+        self.clear_interval()
+        for plot in (self.replay_rate_plot, self.replay_angle_plot):
+            plot.selection_enabled = bool(self.pose_times)
         deg = 180.0 / 3.141592653589793
         t = list(out['time'])
         curves = []
@@ -1345,6 +1364,50 @@ class VehicleTab(QWidget):
                      self.replay_rate_plot, self.replay_angle_plot):
             plot.set_curves([])
         self.status.setText(note)
+
+    def clear_timeline(self):
+        self.pose_times = []
+        for plot in (self.replay_rate_plot, self.replay_angle_plot):
+            plot.selection_enabled = False
+            plot.interval = None
+            plot.set_cursor(None)
+        self.interval_label.setText("Run log replay to select an interval.")
+
+    def clear_interval(self):
+        if self.pose_times:
+            self.replay.slider.setRange(0, len(self.pose_times) - 1)
+        for plot in (self.replay_rate_plot, self.replay_angle_plot):
+            plot.interval = None
+            plot.update()
+        self.interval_label.setText(
+            "Full interval; drag to select, click to seek.")
+
+    def select_interval(self, start, end):
+        if not self.pose_times:
+            return
+
+        def nearest(t):
+            return min(range(len(self.pose_times)),
+                       key=lambda i: abs(self.pose_times[i] - t))
+        lo, hi = nearest(start), nearest(end)
+        self.replay.play.setChecked(False)
+        if lo != hi:
+            self.replay.slider.setRange(lo, hi)
+            interval = (self.pose_times[lo], self.pose_times[hi])
+            for plot in (self.replay_rate_plot, self.replay_angle_plot):
+                plot.interval = interval
+                plot.update()
+            self.interval_label.setText(
+                f"Replay {interval[0]:.2f} to {interval[1]:.2f} s")
+        else:
+            self.clear_interval()
+        self.replay.slider.setValue(lo)
+        self._handlers['frame']('vehicle', self.replay.slider.value())
+
+    def sync_replay_cursor(self, index):
+        if 0 <= index < len(self.pose_times):
+            for plot in (self.replay_rate_plot, self.replay_angle_plot):
+                plot.set_cursor(self.pose_times[index])
 
     def setups(self):
         """The vehicle setup the controls show."""
