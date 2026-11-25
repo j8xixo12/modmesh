@@ -6,13 +6,12 @@
 Load the multibody engine and the suspension package the app drives.
 
 Both ship with solvcon: the engine is :mod:`solvcon.multibody` (the C++
-solver) and the corner models and K&C analyses are
+solver) and the vehicle models and their analyses are
 :mod:`solvcon.multibody.suspension`.  :func:`load` imports them and reports
 in words a user can act on when solvcon was built without the engine.
 """
 
 import importlib
-import os
 
 __all__ = [
     'Engine',
@@ -31,20 +30,13 @@ class Engine(object):
     :ivar mbs: The :mod:`solvcon.multibody` module.
     """
 
-    MODULES = ('alignment', 'axle', 'car', 'compliance', 'corner', 'kc',
-               'longitudinal', 'metrics', 'model', 'racechrono',
-               'reference', 'replay', 'ride', 'road', 'sensitivity',
-               'tuning', 'vehicle')
+    MODULES = ('car', 'longitudinal', 'model', 'racechrono', 'replay',
+               'tuning')
 
     def __init__(self, mbs, modules):
         self.mbs = mbs
         for name, module in modules.items():
             setattr(self, name, module)
-
-    @property
-    def data_dir(self):
-        """The directory of the bundled corner models."""
-        return os.path.join(os.path.dirname(self.model.__file__), 'data')
 
 
 def load():
@@ -73,8 +65,6 @@ def load():
             raise EngineUnavailable(
                 f"cannot import solvcon.multibody.suspension.{name}: "
                 f"{exc}") from exc
-    modules['arrays'] = importlib.import_module(
-        'solvcon.multibody.tools.arrays')
     return Engine(mbs, modules)
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

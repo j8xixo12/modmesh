@@ -19,8 +19,8 @@ from pathlib import Path
 import numpy as np
 
 from solvcon import multibody
-from solvcon.apps.golf_r import suspension_candidate as sc
-from solvcon.apps.golf_r import vehicle_candidate as vc
+from solvcon.apps.suspension import _ac_corner as sc
+from solvcon.apps.suspension import _ac_vehicle as vc
 from solvcon.multibody.suspension import axle, car, kc
 from solvcon.multibody.suspension.model import CornerModel, damper_table
 
@@ -49,12 +49,12 @@ class CandidateTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_one_tire_in_every_model(self):
-        # The multibody vehicle, the handling diagram, and the bicycle and
-        # wheel models use the same Magic Formula of the AC data.
-        from solvcon.apps.golf_r.bicycle import tire_from_data
+        # The multibody vehicle and the handling diagram use the Magic
+        # Formula of the AC data.
+        from solvcon.apps.suspension._ac_tire import ac_tire
 
         vm = vc.vehicle_model(self.tmp.name)
-        tire = tire_from_data(self.tmp.name)
+        tire, _ = ac_tire(sc.tyre_section('front', self.tmp.name))
         for front in (True, False):
             engine = vm.tire(front)
             self.assertEqual(engine.fz0, tire.model.fz0)
@@ -157,11 +157,10 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual((lat['mu'], lat['load_exponent']), (1.1, 0.8))
         self.assertEqual(mf['longitudinal']['mu'], 1.15)
         self.assertEqual(data['tire']['relaxation_length'], 0.3)
-        # The rack travel (mm) per degree of the steering wheel.
-        self.assertAlmostEqual(data['rack_ratio'], 2.1 / 15.0, places=12)
+        # STEER_RATIO: steering wheel angle per front wheel angle.
+        self.assertEqual(data['steer_ratio'], 15.0)
         vm = vc.vehicle_model(self.tmp.name)
-        self.assertAlmostEqual(vm.rack_ratio,
-                               math.degrees(2.1e-3 / 15.0), places=12)
+        self.assertEqual(vm.steer_ratio, 15.0)
         tire = vm.tire(True)
         self.assertAlmostEqual(
             -tire.force(3000.0, 0.0, math.radians(8.0))[1], 1.1 * 3000.0,

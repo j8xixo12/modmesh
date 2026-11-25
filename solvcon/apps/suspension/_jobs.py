@@ -6,10 +6,9 @@
 Run a long session analysis in a child process, so the window stays live.
 
 A :class:`Job` starts a fresh interpreter (no Qt state is copied), rebuilds
-the session from the state the window has (the model file, the unsaved
-model edits, the setup, the adjusters, the vehicle edits and the added
-vehicle files), runs the session calls, and sends back their results and
-warnings.  :meth:`Job.cancel` ends the process.
+the session from the state the window has (the picked vehicle, the unsaved
+edits, and the added vehicle files), runs the session calls, and sends back
+their results and warnings.  :meth:`Job.cancel` ends the process.
 
 The child is started with :func:`solvcon.system.python_command`:
 :mod:`multiprocessing` starts ``sys.executable -c``, which the pilot binary
@@ -37,15 +36,9 @@ def session_state(session):
     :rtype: dict
     """
     return {
-        'model_path': session.model_path,
-        'model_raw': session.base_model.raw,
-        'model_dirty': session.model_dirty,
-        'setup': dict(session.setup),
-        'adjusters': dict(session.adjusters),
-        'vehicle_raw': session.vehicle_raw,
-        'vehicle_dirty': set(session.vehicle_dirty),
-        'extra_vehicles': list(session.extra_vehicles),
         'vehicle_stem': session.vehicle_stem,
+        'edits': session.edit_state(),
+        'extra_vehicles': list(session.extra_vehicles),
     }
 
 
@@ -53,17 +46,10 @@ def _rebuild(state):
     from . import _engine
     from . import _session
 
-    engine = _engine.load()
-    sess = _session.SuspensionSession(engine, state['model_path'])
-    sess.base_model = engine.model.CornerModel(state['model_raw'])
-    sess.model_dirty = state['model_dirty']
-    sess.setup = dict(state['setup'])
-    sess.adjusters = dict(state['adjusters'])
-    # The vehicle edits kept in the session and the added vehicle files.
-    sess.vehicle_raw = state['vehicle_raw']
-    sess.vehicle_dirty = set(state['vehicle_dirty'])
-    sess.extra_vehicles = list(state['extra_vehicles'])
+    sess = _session.SuspensionSession(_engine.load())
     sess.vehicle_stem = state['vehicle_stem']
+    sess.restore_edits(state['edits'])
+    sess.extra_vehicles = list(state['extra_vehicles'])
     return sess
 
 

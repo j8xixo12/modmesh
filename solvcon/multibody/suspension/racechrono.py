@@ -45,6 +45,7 @@ import numpy as np
 
 __all__ = [
     'ALIASES',
+    'gps_track',
     'read_csv',
     'vehicle_motion',
 ]
@@ -54,6 +55,8 @@ ALIASES = {
     'time': ('timestamp', 'time', 'elapsed_time'),
     'speed': ('speed', 'gps_speed'),
     'bearing': ('bearing', 'heading', 'gps_bearing'),
+    'latitude': ('latitude', 'gps_latitude', 'lat'),
+    'longitude': ('longitude', 'gps_longitude', 'lon', 'lng'),
     'longitudinal_acc': ('longitudinal_acc', 'longitudinal_acceleration',
                          'longitudinal_g'),
     'lateral_acc': ('lateral_acc', 'lateral_acceleration', 'lateral_g'),
@@ -67,6 +70,9 @@ ALIASES = {
 }
 
 STANDARD_GRAVITY = 9.80665
+#: The mean radius of the Earth (m, IUGG) of the flat map of
+#: :func:`gps_track`.
+EARTH_RADIUS = 6371008.8
 
 #: Unit (normalized) to (scale, offset) into SI.
 _UNITS = {
@@ -261,6 +267,62 @@ def _steering(time, wheel, ay, speed, notes):
     return wheel - fit[1]
 
 
+def _samples(log):
+    """The rows of a log in time order, one for each time: ``(rows,
+    time)``."""
+    time = log['data'][_find(log, 'time')]
+    order = np.argsort(time, kind='stable')
+    good = np.isfinite(time[order])
+    order = order[good]
+    time = time[order]
+    keep = np.concatenate([[True], np.diff(time) > 0.0])
+    return order[keep], time[keep]
+
+
+def gps_track(log):
+    """The path of the GPS positions of a log on a flat map.
+
+    A row that repeats the position of the row before is left out.  (The
+    export of RaceChrono Pro 10.2 moves the position on every row, also
+    between two GPS fixes, so the path has the rate of the log.)  The map
+    is the tangent plane at the mean position, x to the east and y to the
+    north; on the few kilometres of a circuit its error is far below the
+    accuracy of a GPS fix.
+
+    :return: dict with ``time`` (s from the first sample of the log, the
+        time of :func:`vehicle_motion`), ``x``, and ``y`` (m)
+    :raises ValueError: without a latitude and a longitude channel, or with
+        fewer than two positions
+    """
+    columns = [_find(log, name) for name in ('latitude', 'longitude')]
+    if None in columns:
+        raise ValueError("the log has no GPS position (latitude and "
+                         "longitude)")
+    order, time = _samples(log)
+    start = time[0]
+    angles = []
+    for j in columns:
+        values = log['data'][j][order]
+        # read_csv gives rad for a unit it knows; a position without a
+        # unit is in degrees.
+        unit = log['columns'][j][1].lower().replace(' ', '')
+        angles.append(values if unit in ('deg', '°', 'rad')
+                      else np.radians(values))
+    lat, lon = angles
+    good = np.isfinite(lat) & np.isfinite(lon)
+    time, lat, lon = time[good], lat[good], lon[good]
+    if len(time):
+        fix = np.concatenate([[True], (np.diff(lat) != 0.0)
+                              | (np.diff(lon) != 0.0)])
+        time, lat, lon = time[fix], lat[fix], lon[fix]
+    if len(time) < 2:
+        raise ValueError("the log has fewer than two GPS positions")
+    lat0, lon0 = float(np.mean(lat)), float(np.mean(lon))
+    return {'time': time - start,
+            'x': EARTH_RADIUS * math.cos(lat0) * (lon - lon0),
+            'y': EARTH_RADIUS * (lat - lat0)}
+
+
 def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
                    prefer_source=None):
     """The motion of the vehicle in the axes of :mod:`suspension.car` (x
@@ -284,14 +346,7 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
     :raises ValueError: without a time or a lateral acceleration channel
     """
     data = log['data']
-    j = _find(log, 'time')
-    time = data[j]
-    order = np.argsort(time, kind='stable')
-    good = np.isfinite(time[order])
-    order = order[good]
-    time = time[order]
-    keep = np.concatenate([[True], np.diff(time) > 0.0])
-    order, time = order[keep], time[keep]
+    order, time = _samples(log)
     notes = []
 
     def channel(name):

@@ -171,6 +171,97 @@ def test_steering_wheel_sign_and_zero():
                                wheel - 2.5, atol=0.01)
 
 
+def _circle(center, radius, count):
+    """Latitude and longitude (deg) of points on a circle about ``center``
+    (deg): the destination of a great circle course of the length
+    ``radius`` (m) on the sphere, at the bearings 0 (north), then clockwise.
+
+    This is the exact sphere, not the flat map of ``gps_track``.
+    """
+    lat0, lon0 = (math.radians(v) for v in center)
+    arc = radius / rc.EARTH_RADIUS
+    out = []
+    for k in range(count):
+        bearing = 2.0 * math.pi * k / count
+        lat = math.asin(math.sin(lat0) * math.cos(arc)
+                        + math.cos(lat0) * math.sin(arc) * math.cos(bearing))
+        lon = lon0 + math.atan2(
+            math.sin(bearing) * math.sin(arc) * math.cos(lat0),
+            math.cos(arc) - math.sin(lat0) * math.sin(lat))
+        out.append((math.degrees(lat), math.degrees(lon)))
+    return out
+
+
+def _write_gps_log(path, positions, repeat=1, units=True):
+    """A CSV v3 log (or a single header one without units) with each
+    position on ``repeat`` rows, 0.1 s apart."""
+    with open(path, 'w') as fobj:
+        if units:
+            fobj.write("timestamp,latitude,longitude,lateral_acc\n"
+                       "unix time,deg,deg,G\n,100: gps,100: gps,calc\n")
+        else:
+            fobj.write("Time (s),Latitude,Longitude,Lateral acceleration "
+                       "(G)\n")
+        k = 0
+        for lat, lon in positions:
+            for _ in range(repeat):
+                fobj.write(f"{1.7e9 + 0.1 * k:.1f},{lat:.9f},{lon:.9f},"
+                           "0.0\n")
+                k += 1
+
+
+def test_gps_track_is_the_path_in_metres(tmp_path):
+    # LihPao: 24.1 N, 120.9 E.  A circle of 300 m, 72 points.
+    positions = _circle((24.1, 120.9), 300.0, 72)
+    path = str(tmp_path / 'circle.csv')
+    _write_gps_log(path, positions)
+    track = rc.gps_track(rc.read_csv(path))
+    assert 72 == len(track['time'])
+    np.testing.assert_allclose(track['time'], 0.1 * np.arange(72),
+                               atol=1e-6)
+    # The mean of the points is the center: every point is 300 m from it.
+    np.testing.assert_allclose(np.hypot(track['x'], track['y']), 300.0,
+                               atol=0.01)
+    # x is east and y is north: the first point is north of the center,
+    # the point a quarter of the circle later is east of it.
+    assert track['y'][0] == pytest.approx(300.0, abs=0.01)
+    assert abs(track['x'][0]) < 0.01
+    assert track['x'][18] == pytest.approx(300.0, abs=0.01)
+    assert abs(track['y'][18]) < 0.01
+
+
+def test_gps_track_drops_repeated_positions_and_reads_degrees(tmp_path):
+    positions = _circle((24.1, 120.9), 300.0, 12)
+    path = str(tmp_path / 'held.csv')
+    _write_gps_log(path, positions, repeat=5)
+    track = rc.gps_track(rc.read_csv(path))
+    # One point for each position, at the time of its first row.
+    assert 12 == len(track['time'])
+    np.testing.assert_allclose(track['time'], 0.5 * np.arange(12),
+                               atol=1e-6)
+    np.testing.assert_allclose(np.hypot(track['x'], track['y']), 300.0,
+                               atol=0.01)
+    # A position without a unit is in degrees.
+    bare = str(tmp_path / 'bare.csv')
+    _write_gps_log(bare, positions, units=False)
+    other = rc.gps_track(rc.read_csv(bare))
+    np.testing.assert_allclose(other['x'], track['x'], atol=1e-6)
+    np.testing.assert_allclose(other['y'], track['y'], atol=1e-6)
+
+
+def test_gps_track_needs_positions(tmp_path):
+    bare = str(tmp_path / 'bare.csv')
+    with open(bare, 'w') as fobj:
+        fobj.write("timestamp,lateral_acc\nunix time,G\n,calc\n"
+                   "1.0,0.0\n1.1,0.0\n")
+    with pytest.raises(ValueError, match="no GPS position"):
+        rc.gps_track(rc.read_csv(bare))
+    path = str(tmp_path / 'one.csv')
+    _write_gps_log(path, [(24.1, 120.9)], repeat=4)
+    with pytest.raises(ValueError, match="fewer than two"):
+        rc.gps_track(rc.read_csv(path))
+
+
 def test_rejects_a_file_without_a_time_header():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'x.csv')

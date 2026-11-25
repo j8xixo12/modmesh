@@ -2,22 +2,22 @@
 # BSD 3-Clause License, see COPYING
 
 
-"""The suspension session without the GUI: the curves it shows are the ones
-the suspension package computes, an adjuster change keeps the replaced
-curve, and a failed sweep never replaces a valid result.
+"""The vehicle session without the GUI: the model tree it shows, the edits
+of the vehicle data and of the corner of each axle, and the analyses.
 
-The engine lives outside solvcon, so these tests skip where it is not
-installed.
+The engine is a build option, so these tests skip where it is not built.
 """
 
 import json
+import math
 import os
+import shutil
 import tempfile
 import unittest
 
 import numpy as np
 
-from solvcon.apps.suspension import _engine, _scene, _session
+from solvcon.apps.suspension import _engine, _jobs, _scene, _session
 
 try:
     ENGINE = _engine.load()
@@ -28,86 +28,6 @@ else:
     WHY = ""
 
 requires_engine = unittest.skipUnless(ENGINE, f"no engine: {WHY}")
-
-
-@requires_engine
-class LibraryTC(unittest.TestCase):
-    """Every model of the library loads, sweeps, draws, and runs the quarter
-    car; the controls follow the parts the model has."""
-
-    def test_library_lists_the_types(self):
-        sess = _session.SuspensionSession(ENGINE)
-        rows = sess.library()
-        self.assertEqual('race_front_corner', rows[0][0])
-        kinds = {kind for _, _, kind in rows}
-        self.assertTrue({'macpherson', 'double_wishbone_pullrod',
-                         'five_link', 'semi_trailing_arm',
-                         'four_link_virtual_kingpin'} <= kinds)
-
-    def test_every_model_sweeps_and_draws(self):
-        sess = _session.SuspensionSession(ENGINE)
-        for stem, _, _ in sess.library():
-            sess.load_library(stem)
-            model = sess.base_model
-            self.assertEqual(model.has_rack, 'steer' in sess.kinds(), stem)
-            self.assertTrue(sess.set_kind('bump'), stem)
-            pose = sess.pose()
-            geom = sess.geometry()
-            meshes = geom.body_meshes()
-            self.assertEqual(1.0, geom.outboard(), stem)
-            for body in geom.bodies():
-                self.assertIn(body, meshes, stem)
-                self.assertIn(body, pose, stem)
-            segments = geom.link_segments(pose)
-            for name in model.links:
-                self.assertIn(name, segments)
-            self.assertIn('spring', segments)
-            self.assertEqual(model.has_strut, 'strut' in segments)
-            # The upright points ride on the upright at the design pose.
-            points = geom.hardpoints(pose)
-            for name in model.upright_point_names():
-                design, now = points[name]
-                cursor = sess.current.x[sess.cursor]
-                if abs(cursor) < 1e-9:
-                    np.testing.assert_allclose(now, design, atol=1e-6)
-            groups = dict(sess.outline())
-            names = [name for name, _ in groups['Bodies']]
-            self.assertEqual(model.has_rocker, 'rocker' in names, stem)
-            self.assertEqual(model.has_rack, 'rack' in names, stem)
-            links = [name for name, _ in groups['Links']]
-            self.assertEqual(model.has_strut, 'strut' in links, stem)
-            self.assertEqual(model.has_arm, 'trailing arm' in links, stem)
-            self.assertTrue(sess.forces(), stem)
-            out = sess.run_compliance([0.0, 1000.0, 0.0])
-            self.assertTrue(out['completed'], (stem, out['message']))
-            self.assertTrue(sess.set_kind('roll'), stem)
-            if model.has_rack:
-                self.assertTrue(sess.set_kind('steer'), stem)
-            if not model.has_rack:
-                with self.assertRaisesRegex(ValueError, "no steer sweep"):
-                    sess.set_kind('steer')
-
-    def test_missing_adjuster_is_refused(self):
-        sess = _session.SuspensionSession(ENGINE)
-        sess.load_library('semi_trailing_rear')
-        self.assertFalse(sess.has_adjuster('caster_shim'))
-        with self.assertRaisesRegex(ValueError, "no caster_shim"):
-            sess.set_adjuster('caster_shim', 1.0)
-        self.assertTrue(sess.set_adjuster('camber_shim', 1.0))
-
-    def test_quarter_car_without_a_rocker(self):
-        sess = _session.SuspensionSession(ENGINE)
-        sess.load_library('macpherson_front')
-        run = sess.quarter_car(400.0, road=('bump', {
-            'speed': 30.0, 'height': 40.0, 'length': 150.0,
-            'duration': 0.3}), dt=2.e-3)
-        self.assertTrue(run.start(), run.message)
-        self.assertNotIn('rocker', run.numbers)
-        while run.advance(50):
-            pass
-        self.assertTrue(run.completed, run.message)
-        self.assertGreater(max(run.history['travel']), 5.0)
-        self.assertIn('upright', run.poses[-1])
 
 
 class WheelMeshTC(unittest.TestCase):
@@ -184,502 +104,239 @@ class WheelMeshTC(unittest.TestCase):
         low = geom.upright_local('lower_front_outer')
         self.assertEqual(2, len(geom.knuckle_path(low)))
 
-    @requires_engine
-    def test_no_part_enters_the_wheel(self):
-        # Over the bump sweep, no knuckle bar, link, rod, or strut of a
-        # library model enters the tire or the rim; the rim grows to hold
-        # the ball joints inside its barrel.
-        sess = _session.SuspensionSession(ENGINE)
-        for stem, _, _ in sess.library():
-            sess.load_library(stem)
-            self.assertTrue(sess.run_sweep(), stem)
-            geom = sess.geometry()
+    def test_no_knuckle_bar_enters_the_wheel(self):
+        # No knuckle bar of a library model enters the tire or the rim; the
+        # rim grows to hold the ball joints inside its barrel.
+        from solvcon.multibody.suspension import model
+        for path in sorted(model.DATA_DIR.glob('*.json')):
+            geom = _scene.CornerGeometry(model.CornerModel.load(path))
             for name in geom.upright_points:
                 if 'wheel_center' == name:
                     continue
-                path = geom.knuckle_path(geom.upright_local(name))
-                for start, end in zip(path[:-1], path[1:]):
+                bar = geom.knuckle_path(geom.upright_local(name))
+                for start, end in zip(bar[:-1], bar[1:]):
                     for s in np.linspace(0.0, 1.0, 41):
                         self.assertFalse(
                             geom.in_wheel(start + s * (end - start)),
-                            f"{stem}: knuckle bar of {name}")
-            for index in range(0, len(sess.current), 4):
-                pose = sess.pose(index)
-                trans, rot = geom.frames(pose)['upright']
-                for seg, (p0, p1) in geom.link_segments(pose).items():
-                    if 'virtual_kingpin_front' == stem and 'spring' == seg:
-                        # The damper point of the source grazes the inner
-                        # sidewall by up to 3 mm (a line, not a body).
-                        continue
-                    for s in np.linspace(0.0, 1.0, 41):
-                        local = rot.T @ (p0 + s * (p1 - p0) - trans)
-                        self.assertFalse(geom.in_wheel(local),
-                                         f"{stem}: {seg} at point {index}")
+                            f"{path.stem}: knuckle bar of {name}")
+
+
+class AlignmentTC(unittest.TestCase):
+    """Camber and toe of a corner file are the direction of its wheel spin
+    axis (the left wheel: + y outboard)."""
+
+    def test_angles_of_a_spin_axis(self):
+        # The converter of Assetto Corsa data: camber -3.4 deg, 0.2756 deg
+        # toe-in.
+        camber, toe = math.radians(-3.4), math.radians(0.2756)
+        corner = {'wheel': {'spin_axis': [
+            math.sin(toe) * math.cos(camber),
+            math.cos(toe) * math.cos(camber), -math.sin(camber)]}}
+        angles = _session.alignment(corner)
+        self.assertAlmostEqual(-3.4, angles['camber'], places=9)
+        self.assertAlmostEqual(0.2756, angles['toe'], places=9)
+
+    def test_one_angle_changes_and_the_other_stays(self):
+        corner = {'wheel': {'spin_axis': [0.0, 1.0, 0.0]}}
+        _session.set_alignment(corner, 'camber', -2.5)
+        _session.set_alignment(corner, 'toe', 0.3)
+        _session.set_alignment(corner, 'camber', -1.0)
+        angles = _session.alignment(corner)
+        self.assertAlmostEqual(-1.0, angles['camber'], places=9)
+        self.assertAlmostEqual(0.3, angles['toe'], places=9)
+        self.assertAlmostEqual(1.0, float(np.linalg.norm(
+            corner['wheel']['spin_axis'])), places=12)
+
+    def test_a_bad_angle_is_refused(self):
+        corner = {'wheel': {'spin_axis': [0.0, 1.0, 0.0]}}
+        with self.assertRaisesRegex(ValueError, "within 30 deg"):
+            _session.set_alignment(corner, 'camber', 45.0)
+        with self.assertRaisesRegex(ValueError, "no alignment angle"):
+            _session.set_alignment(corner, 'caster', 1.0)
+        self.assertEqual([0.0, 1.0, 0.0], corner['wheel']['spin_axis'])
 
 
 @requires_engine
-class BumpSweepTC(unittest.TestCase):
+class VehicleEditTC(unittest.TestCase):
+    """The model tree of a vehicle and the edits of its values: an edit is
+    kept in the session, reaches the vehicle the analyses build, and is
+    written by save to the file that holds the value."""
 
-    def setUp(self):
-        self.sess = _session.SuspensionSession(ENGINE)
-        self.assertTrue(self.sess.run_sweep())
-
-    def _reference(self, **adjusters):
-        model = ENGINE.model.CornerModel.load(self.sess.model_path)
-        model.set_adjusters(**{k: v / 1.e3 for k, v in adjusters.items()})
-        # The session sweeps the mm range it shows, converted to m.
-        travels = self.sess.travels()
-        np.testing.assert_allclose(
-            np.linspace(-0.04, 0.04, 33, dtype='float64'), travels,
-            rtol=0.0, atol=1.e-15)
-        return ENGINE.kc.bump_sweep(ENGINE.mbs, model, travels)
-
-    def test_curves_are_the_package_output(self):
-        # The app must draw what the K&C analysis computes, not a copy that
-        # drifted: every curve equals bump_sweep bit for bit.
-        ref = self._reference()
-        current = self.sess.current
-        self.assertEqual('bump', current.kind.name)
-        for curve in _session.CURVES['bump']:
-            with self.subTest(curve=curve.key):
-                np.testing.assert_array_equal(ref[curve.key],
-                                              current.data[curve.key])
-                xs, ys = current.curve(curve.key)
-                np.testing.assert_array_equal(ref['travel'] * 1.e3, xs)
-                np.testing.assert_array_equal(ref[curve.key] * curve.scale,
-                                              ys)
-
-    def test_adjuster_keeps_the_replaced_curve(self):
-        base = self.sess.current
-        self.assertTrue(self.sess.set_adjuster('camber_shim', 2.0))
-        self.assertIs(base, self.sess.previous)
-        self.assertEqual(2.0, self.sess.current.setup['camber_shim'])
-        np.testing.assert_array_equal(
-            self._reference(camber_shim=2.0)['camber'],
-            self.sess.current.data['camber'])
-        # The shim spaces the upper ball joint outboard: more negative
-        # camber over the whole travel.
-        self.assertTrue(np.all(self.sess.current.data['camber']
-                               < base.data['camber']))
-        # A second change moves the window: the replaced curve is the one
-        # of the first change, not the design.
-        first = self.sess.current
-        self.assertTrue(self.sess.set_adjuster('toe_link', -0.5))
-        self.assertIs(first, self.sess.previous)
-
-    def test_failed_sweep_keeps_the_last_valid_result(self):
-        self.sess.set_cursor(10)
-        valid = self.sess.current
-        pose = self.sess.pose()
-        # 400 mm of bump pulls the wheel past the reach of the links.
-        self.assertFalse(self.sess.set_range(-40.0, 400.0, 12))
-        self.assertIs(valid, self.sess.current)
-        self.assertEqual(10, self.sess.cursor)
-        for body, (pos, quat) in self.sess.pose().items():
-            np.testing.assert_array_equal(pose[body][0], pos)
-            np.testing.assert_array_equal(pose[body][1], quat)
-        error, shown = self.sess.warnings[:2]
-        self.assertEqual('error', error['level'])
-        self.assertIn("did not converge", error['message'])
-        self.assertIn("of 12 points converged", error['message'])
-        self.assertIn("showing the last valid result", shown['message'])
-
-    def test_unassemblable_adjuster_keeps_the_last_valid_result(self):
-        valid = self.sess.current
-        # A tie rod half a meter longer cannot be assembled at all.
-        self.assertFalse(self.sess.set_adjuster('toe_link', 500.0))
-        self.assertIs(valid, self.sess.current)
-        self.assertIsNone(self.sess.previous)
-        self.assertEqual(500.0, self.sess.adjusters['toe_link'])
-        self.assertIn("toe link +500.00 mm", self.sess.warnings[0]['message'])
-
-    def test_links_keep_their_length_in_the_view(self):
-        # The 3D view draws the links from the solved poses; a pose read
-        # with the wrong frame convention would stretch them.
-        geometry = self.sess.geometry()
-        model = geometry.model
-        for index in (0, 16, 32):
-            segments = geometry.link_segments(self.sess.pose(index))
-            for name in model.links:
-                start, end = segments[name]
-                self.assertAlmostEqual(model.link_length(name) * 1.e3,
-                                       np.linalg.norm(end - start),
-                                       places=5)
-            start, end = segments['pushrod']
-            length = np.linalg.norm(model.hp['pushrod_outer']
-                                    - model.hp['pushrod_inner']) * 1.e3
-            self.assertAlmostEqual(length, np.linalg.norm(end - start),
-                                   places=5)
-
-    def test_sweep_pose_keeps_the_chassis_at_design(self):
-        geometry = self.sess.geometry()
-        trans, quat = geometry.object_poses(self.sess.pose(0))['chassis']
-        np.testing.assert_array_equal([0.0, 0.0, 0.0], trans)
-        np.testing.assert_array_equal([1.0, 0.0, 0.0, 0.0], quat)
-
-    def test_hardpoints_are_where_the_links_end(self):
-        # The 3D pick and readout use hardpoints(); they must be the ends
-        # of the drawn links at every pose.
-        geometry = self.sess.geometry()
-        for index in (0, 32):
-            pose = self.sess.pose(index)
-            points = geometry.hardpoints(pose)
-            segments = geometry.link_segments(pose)
-            for name, (_, inner, outer) in geometry.model.links.items():
-                start, end = segments[name]
-                np.testing.assert_allclose(start, points[inner][1],
-                                           atol=1.e-9)
-                np.testing.assert_allclose(end, points[outer][1], atol=1.e-9)
-            start, end = segments['pushrod']
-            np.testing.assert_allclose(start, points['pushrod_outer'][1],
-                                       atol=1.e-9)
-            np.testing.assert_allclose(end, points['pushrod_inner'][1],
-                                       atol=1.e-9)
-        # At design travel the current position is the design position.
-        middle = self.sess.pose(16)
-        for name, (design, now) in geometry.hardpoints(middle).items():
-            np.testing.assert_allclose(design, now, atol=1.e-6,
-                                       err_msg=name)
-
-    def test_rotation_is_the_engine_convention(self):
-        quat = self.sess.pose(0)['upright'][1]
-        np.testing.assert_allclose(ENGINE.metrics.rot(quat),
-                                   _scene.rotation(quat), atol=1.e-15)
-
-    def test_csv_names_the_model_and_the_units(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "sweep.csv")
-            self.sess.export_csv(path)
-            with open(path) as fobj:
-                lines = fobj.read().splitlines()
-        self.assertIn(f"# model file: {self.sess.model_path}", lines)
-        units = [line for line in lines if line.startswith("# units:")]
-        self.assertIn("camber [deg]", units[0])
-        self.assertIn("scrub [mm]", units[0])
-        header = lines[len([ln for ln in lines if ln.startswith("#")])]
-        self.assertTrue(header.startswith("Wheel travel (+ bump) [mm],"))
-        rows = lines[lines.index(header) + 1:]
-        self.assertEqual(33, len(rows))
-        first = [float(v) for v in rows[0].split(",")]
-        self.assertEqual(-40.0, first[0])
-        self.assertAlmostEqual(self.sess.current.curve('camber')[1][0],
-                               first[1], places=8)
-
-    def test_joints_are_named_for_the_warnings(self):
-        rig = ENGINE.corner.kc_rig(ENGINE.mbs, self.sess.model())
-        names = set(self.sess._joint_names(rig).values())
-        self.assertTrue(set(self.sess.model().links) <= names)
-        self.assertIn('wheel travel driver', names)
-        self.assertIn('rack driver (steer)', names)
-        self.assertEqual(rig[0].get_njoint(), len(names))
-
-    def test_force_arrows_balance_the_upright(self):
-        # On a K&C rig the upright is held by the links, the pushrod, and
-        # the travel driver; with the driver left out the arrows carry what
-        # the driver does not.
-        forces = self.sess.forces(32)
-        names = [name for name, _, _ in forces]
-        self.assertIn('pushrod', names)
-        self.assertIn('spring', names)
-        self.assertNotIn('wheel travel driver', names)
-
-
-@requires_engine
-class OtherSweepTC(unittest.TestCase):
-
-    def test_steer_and_roll_are_the_package_output(self):
+    def _session(self):
         sess = _session.SuspensionSession(ENGINE)
-        self.assertTrue(sess.set_kind('steer'))
-        racks = sess.travels()
-        ref = ENGINE.kc.steer_sweep(ENGINE.mbs, sess.model(), racks)
-        np.testing.assert_array_equal(ref['toe'], sess.current.data['toe'])
-        self.assertEqual(25, len(sess.current.poses))
-        self.assertTrue(sess.set_kind('roll'))
-        travels = sess.travels()
-        ref = ENGINE.axle.roll_sweep(ENGINE.mbs, sess.model(), travels)
-        np.testing.assert_array_equal(ref['moment'],
-                                      sess.current.data['moment'])
-        self.assertIsNone(sess.previous)
+        sess.set_vehicle('coilover_car')
+        return sess
 
-    def test_outline_shows_units(self):
+    def _copy(self, tmp, inline_rear=False):
+        """A copy of the coilover car and its corner files in ``tmp``; the
+        rear corner in the vehicle file with ``inline_rear``."""
+        from solvcon.multibody.suspension import car, model
+        with open(os.path.join(car.DATA_DIR, 'coilover_car.json')) as fobj:
+            data = json.load(fobj)
+        for axle in _session.AXLES:
+            source = model.DATA_DIR / f"{data[axle]}.json"
+            if inline_rear and 'rear' == axle:
+                with open(source) as fobj:
+                    data[axle] = json.load(fobj)
+                continue
+            shutil.copy(source, os.path.join(tmp, f"{axle}.json"))
+            data[axle] = f"{axle}.json"
+        path = os.path.join(tmp, 'car.json')
+        with open(path, 'w') as fobj:
+            json.dump(data, fobj)
+        return path
+
+    def test_tree_has_the_vehicle_and_both_axles(self):
         sess = _session.SuspensionSession(ENGINE)
-        outline = dict(sess.outline())
-        self.assertEqual(['Bodies', 'Links', 'Drivers', 'Forces',
-                          'Adjusters'], [group for group, _ in
-                                         sess.outline()])
-        spring = dict(dict(outline['Forces'])['spring'])
-        self.assertEqual("150 N/mm", spring['rate'])
-        link = dict(dict(outline['Links'])['tie_rod'])
-        self.assertTrue(link['length'].endswith(" mm"))
+        self.assertEqual([], sess.outline())
+        sess.set_vehicle('coilover_car')
+        out = sess.outline()
+        self.assertEqual(['Vehicle', 'Front axle', 'Rear axle'],
+                         [group for group, _ in out])
+        for group in ('Front axle', 'Rear axle'):
+            names = [name for name, _ in dict(out)[group]]
+            for name in ('alignment', 'spring', 'anti-roll bar', 'tire',
+                         'upright'):
+                self.assertIn(name, names, group)
+        self.assertIn('strut', [n for n, _ in dict(out)['Front axle']])
+        self.assertIn('link_5', [n for n, _ in dict(out)['Rear axle']])
+        # Every editable row names its part and has a unit column.
+        rows = sess.editable('Front axle', 'spring')
+        self.assertIn(('k', ('front', 'spring', 'k'), "N/mm", "60.0"),
+                      rows)
+        rows = sess.editable('Vehicle', 'vehicle data')
+        self.assertIn(('sprung_mass', ('vehicle', 'sprung_mass'), "kg"),
+                      [row[:3] for row in rows])
 
+    def test_spring_edit_reaches_one_axle_of_the_vehicle(self):
+        sess = self._session()
+        before = sess.vehicle_readouts('coilover_car')
+        sess.edit(('front', 'spring', 'k'), '120')
+        self.assertEqual({('coilover_car', 'front')}, sess.dirty)
+        vm = sess._vehicle('coilover_car', None)
+        self.assertEqual(120.0e3, vm.front.spring_k)
+        self.assertEqual(
+            120.0, sess.vehicle_setup('coilover_car')['front']['spring_rate'])
+        after = sess.vehicle_readouts('coilover_car')
+        # The wheel rate follows the spring: k MR^2 doubles.
+        mr = before['front']['motion_ratio']
+        self.assertAlmostEqual(
+            60.0 * mr * mr, after['front']['wheel_rate']
+            - before['front']['wheel_rate'], delta=0.5)
+        self.assertEqual(before['rear'], after['rear'])
+        # The files are as they were.
+        other = _session.SuspensionSession(ENGINE)
+        self.assertEqual(
+            60.0, other.axle_data('coilover_car', 'front')['spring']['k'])
 
-@requires_engine
-class RollAxleTC(unittest.TestCase):
-
-    def test_both_corners_are_posed(self):
-        sess = _session.SuspensionSession(ENGINE)
-        self.assertTrue(sess.set_kind('roll'))
-        left, right = sess.geometries()
-        self.assertEqual(_session.RIGHT, right.suffix)
-        pose = sess.pose(0)
-        for body in ('upright', 'rocker', 'rack', 'arb'):
-            self.assertIn(body, pose)
-            self.assertIn(body + _session.RIGHT, pose)
-        # Opposite wheel travel: the wheels move apart in z by twice the
-        # swept value.
-        dz = (pose['upright'][0][2] - pose['upright_right'][0][2]) * 1.e3
-        self.assertAlmostEqual(2.0 * sess.current.x[0], dz, places=6)
-        # The mirrored corner keeps its link lengths, which a wrong body
-        # number or mirror would break.
-        for geom in (left, right):
-            segments = geom.link_segments(pose)
-            for name in geom.model.links:
-                start, end = segments[name + geom.suffix]
-                self.assertAlmostEqual(geom.model.link_length(name) * 1.e3,
-                                       np.linalg.norm(end - start),
-                                       places=5)
-        self.assertEqual(2 + 4 * 2, len(_scene.arb_segments(left, right,
-                                                            pose)))
-
-    def test_force_arrows_on_both_corners(self):
-        sess = _session.SuspensionSession(ENGINE)
-        self.assertTrue(sess.set_kind('roll'))
-        names = [name for name, _, _ in sess.forces(0)]
-        for name in ('tie_rod', 'tie_rod_right', 'pushrod_right', 'spring',
-                     'spring_right'):
-            self.assertIn(name, names)
-        self.assertFalse([n for n in names if n.startswith('wheel travel')])
-
-
-@requires_engine
-class AnalysisTC(unittest.TestCase):
-
-    DEG = 180.0 / np.pi
-
-    def setUp(self):
-        self.sess = _session.SuspensionSession(ENGINE)
-
-    def test_statics_is_the_compliance_output(self):
-        force = [0.0, 1000.0, -500.0]
-        model = self.sess.model()
-        sys_obj, _ = ENGINE.compliance.compliant_rig(ENGINE.mbs, model)
-        base = ENGINE.compliance.apply_patch_load(ENGINE.mbs, sys_obj, model,
-                                                  [0.0] * 3)
-        loaded = ENGINE.compliance.apply_patch_load(ENGINE.mbs, sys_obj,
-                                                    model, force)
-        out = self.sess.run_compliance(force)
-        self.assertTrue(out['completed'])
-        self.assertEqual((loaded['toe'] - base['toe']) * self.DEG,
-                         out['toe'])
-        self.assertEqual((loaded['camber'] - base['camber']) * self.DEG,
-                         out['camber'])
-        np.testing.assert_array_equal(
-            (loaded['contact_patch'] - base['contact_patch']) * 1.e3,
-            out['patch'])
-        # A lateral push at the patch steers the wheel: the change is real.
-        self.assertNotEqual(0.0, out['toe'])
-
-    def test_modal_is_the_engine_output(self):
-        sys_obj, _ = ENGINE.vehicle.quarter_car(ENGINE.mbs,
-                                                self.sess.model(), 200.0)
-        self.assertTrue(sys_obj.find_equilibrium(tol=1.e-9)['converged'])
-        modal = ENGINE.mbs.modal_analysis(sys_obj)
-        out = self.sess.run_modal(200.0)
-        self.assertTrue(out['completed'])
-        self.assertEqual(['ride', 'wheel hop'],
-                         [name for name, _, _ in out['modes']])
-        self.assertEqual(sorted(zip(np.asarray(modal.frequencies).tolist(),
-                                    np.asarray(modal.damping_ratios)
-                                    .tolist())),
-                         [(f, z) for _, f, z in out['modes']])
-        # A ride mode near 1 to 3 Hz and a wheel hop mode an order above.
-        self.assertLess(out['modes'][0][1], 5.0)
-        self.assertGreater(out['modes'][1][1], 10.0)
-
-    def test_dynamics_is_the_engine_march(self):
-        run = self.sess.quarter_car(200.0, 5.0, 3.0, 0.02, dt=2.e-3)
-        self.assertTrue(run.start())
-        while run.advance(3):
-            pass
-        self.assertTrue(run.completed)
-        self.assertEqual("completed", run.message)
-        self.assertEqual(run.steps + 1, len(run.history['time']))
-        mbs = ENGINE.mbs
-        rig = _session.make_road_input(ENGINE, self.sess.model(), 'rig',
-                                       {'amplitude': 5.0, 'frequency': 3.0,
-                                        'duration': 0.02})
-        sys_obj, hd = ENGINE.vehicle.quarter_car(mbs, self.sess.model(),
-                                                 200.0, road=rig, dt=2.e-3)
-        sys_obj.set_integrator('rk45')
-        sys_obj.set_tolerances(1e-7, 1e-10)
-        z0 = np.asarray(sys_obj.get_body_positions())[1][2]
-        body = [0.0]
-        force = [mbs.get_tire_state(hd['tire'])['normal_force']]
-        for _ in range(run.steps):
-            sys_obj.solve()
-            body.append((np.asarray(sys_obj.get_body_positions())[1][2]
-                         - z0) * 1.e3)
-            force.append(mbs.get_tire_state(hd['tire'])['normal_force'])
-        self.assertEqual(body, run.history['body'])
-        self.assertEqual(force, run.history['force'])
-        # The plate starts at rest (faded in) and rises into the tire.
-        self.assertEqual(0.0, run.history['road'][0])
-        self.assertGreater(run.history['road'][-1], 0.0)
-
-    def test_dynamics_on_a_road(self):
-        # A pothole at 40 km/h: the effective road dips, the tire leaves the
-        # road (force 0) and lands again; the run lasts its duration.
-        run = self.sess.quarter_car(200.0, road=('pothole', {
-            'speed': 40.0, 'depth': 60.0, 'length': 300.0,
-            'duration': 0.4}), dt=5.e-4)
-        self.assertTrue(run.start())
-        while run.advance(200):
-            pass
-        self.assertTrue(run.completed, run.message)
-        self.assertIn("pothole 60 mm x 300 mm at 40 km/h", run.road.name)
-        self.assertLess(min(run.history['road']), -10.0)
-        self.assertGreater(run.airborne_time, 0.0)
-        off = [f for f, c in zip(run.history['force'],
-                                 run.history['contact']) if not c]
-        self.assertEqual([0.0] * len(off), off)
-        self.assertGreater(len(run.road_profile()), 100)
-
-    def test_road_duration_is_the_run_time(self):
-        # The duration sets the simulated time, also past the road (the
-        # car runs on the flat road after the stone), and the status can
-        # tell a duration that ends on the profile.
-        for duration in (0.05, 0.3):
-            run = self.sess.quarter_car(200.0, road=('bump', {
-                'speed': 30.0, 'height': 80.0, 'length': 150.0,
-                'duration': duration}), dt=2.e-3)
-            self.assertTrue(run.start(), run.message)
-            self.assertAlmostEqual(duration - 2.e-3, run.duration)
-            self.assertGreater(run.pass_time, 0.05)
-            self.assertLess(run.pass_time, 0.3)
-        while run.advance(50):
-            pass
-        self.assertTrue(run.completed, run.message)
-        self.assertEqual(len(run.history['time']),
-                         len(run.history['travel']))
-        # The stone hits the bump stop, and the history records it.
-        self.assertGreater(run.stop_time(-1), 0.0)
-        self.assertGreater(max(run.history['stop']), 0.0)
-        self.assertLess(max(run.history['travel']), 70.0)
-        run = self.sess.quarter_car(200.0, road=('bump', {'duration': 0.0}))
-        self.assertFalse(run.start())
-        self.assertIn("duration must be positive", run.message)
-
-    def test_road_cams_use_the_sprung_mass(self):
-        # The static tire deflection, and so the cam contact length, comes
-        # from the quarter car mass, not a fixed one.
-        light = self.sess.road_input('bump', {}, sprung_mass=100.0)
-        heavy = self.sess.road_input('bump', {}, sprung_mass=400.0)
-        self.assertLess(light.cam.reach, heavy.cam.reach)
-
-    def test_bad_road_input_is_reported(self):
-        run = self.sess.quarter_car(200.0, road=('csv', {'path': ''}))
-        self.assertFalse(run.start())
-        self.assertIn("pick a road profile CSV", run.message)
-
-    def test_dynamics_pose_moves_the_corner_with_the_chassis(self):
-        # The 3D view animates the quarter car from run.pose(): the corner
-        # bodies are the engine bodies, the chassis pickups ride on the
-        # sprung mass, and the links keep their length.
-        run = self.sess.quarter_car(200.0, 20.0, 3.0, 0.2, dt=2.e-3)
-        self.assertIsNone(run.pose())
-        self.assertTrue(run.start())
-        # The static equilibrium is the design pose.
-        rest = run.pose()['chassis'][0][2]
-        self.assertAlmostEqual(0.0, rest, places=8)
-        while run.advance(20):
-            pass
-        pose = run.pose()
-        pos = np.asarray(run._sys.get_body_positions())
-        quat = np.asarray(run._sys.get_body_quaternions())
-        for body, num in (('chassis', 1), ('upright', 2), ('rocker', 3),
-                          ('rack', 4)):
-            np.testing.assert_array_equal(pos[num], pose[body][0])
-            np.testing.assert_array_equal(quat[num], pose[body][1])
-        height = run.road.at(run._sys.get_sim_time())[0]
-        self.assertAlmostEqual(height, pose['road'][0][2], places=12)
-        self.assertAlmostEqual(run.history['body'][-1],
-                               (pose['chassis'][0][2] - rest) * 1.e3,
-                               places=9)
-        self.assertGreater(abs(run.history['body'][-1]), 0.5)
-        lift = pose['chassis'][0][2] * 1.e3
-        geometry = self.sess.geometry()
-        model = geometry.model
-        segments = geometry.link_segments(pose)
-        for name, (kind, inner, _) in model.links.items():
-            start, end = segments[name]
-            self.assertAlmostEqual(model.link_length(name) * 1.e3,
-                                   np.linalg.norm(end - start), places=5)
-            if 'rack' != kind:
-                np.testing.assert_allclose(
-                    geometry.hp[inner] + [0.0, 0.0, lift], start,
-                    atol=1.e-9)
-        trans, _ = geometry.object_poses(pose)['chassis']
-        np.testing.assert_array_equal(pose['chassis'][0], trans)
-
-    def test_dynamics_cancel_stops_the_march(self):
-        run = self.sess.quarter_car(200.0, 5.0, 3.0, 1.0)
-        self.assertTrue(run.start())
-        run.advance(2)
-        run.cancel()
-        self.assertTrue(run.finished)
-        self.assertFalse(run.completed)
-        self.assertTrue(run.message.startswith("cancelled at t = 0.004"))
-        self.assertFalse(run.advance(5))
-        self.assertEqual(3, len(run.history['time']))
-
-    def test_sweep_points_are_capped(self):
-        with self.assertRaisesRegex(ValueError, "2 to 201 points"):
-            self.sess.set_range(-40.0, 40.0, 202)
-
-
-@requires_engine
-class SetupSheetTC(unittest.TestCase):
-    """The setup sheet of the session (the numbers are validated in
-    tests/test_multibody_suspension_tuning.py)."""
-
-    def test_setup_changes_every_analysis(self):
-        sess = _session.SuspensionSession(ENGINE)
-        sess.load_library('macpherson_coilover')
-        keys = [row[0] for row in sess.setup_fields()]
-        self.assertEqual(['spring_rate', 'ride_height', 'bump_stop_gap',
-                          'damper_bump', 'damper_rebound', 'arb_rate',
-                          'tire_rate'], keys)
-        self.assertTrue(sess.set_setup('spring_rate', 80.0))
-        self.assertEqual(80e3, sess.model().spring_k)
-        sess.set_setup('ride_height', -20.0)
-        out = sess.setup_readouts(400.0)
+    def test_camber_and_toe_edits_are_the_static_alignment(self):
+        sess = self._session()
+        before = sess.vehicle_readouts('coilover_car')
+        rows = dict((row[0], row) for row in sess.editable('Rear axle',
+                                                           'alignment'))
+        self.assertEqual(('rear', '__alignment__', 'camber'),
+                         rows['camber'][1])
+        self.assertEqual("deg", rows['camber'][2])
+        sess.edit(('rear', '__alignment__', 'camber'), '-2.5')
+        sess.edit(('rear', '__alignment__', 'toe'), '0.2')
+        out = sess.vehicle_readouts('coilover_car')
         self.assertTrue(out['completed'], out['message'])
-        self.assertAlmostEqual(20.0, out['current']['static_travel'])
-        self.assertAlmostEqual(0.0, out['reference']['static_travel'])
-        self.assertGreater(out['current']['ride_frequency'],
-                           out['reference']['ride_frequency'])
-        # The modal analysis and the ride see the setup.
-        modes = sess.run_modal(400.0)['modes']
-        self.assertAlmostEqual(out['current']['ride_mode'], modes[0][1],
-                               places=3)
-        with self.assertRaises(ValueError):
-            sess.set_setup('damper_bump', -1.0)
-        self.assertNotIn('damper_bump', sess.setup)
-        sess.set_setup_reference()
-        again = sess.setup_readouts(400.0)
-        self.assertAlmostEqual(again['current']['ride_frequency'],
-                               again['reference']['ride_frequency'])
+        # The K&C rig of the engine reads the edited angles.
+        self.assertAlmostEqual(-2.5, out['rear']['camber'], places=6)
+        self.assertAlmostEqual(0.2, out['rear']['toe'], places=6)
+        # The other axle keeps its alignment.
+        self.assertEqual(before['front']['camber'], out['front']['camber'])
+        self.assertEqual(before['front']['toe'], out['front']['toe'])
+
+    def test_a_bad_edit_keeps_the_vehicle(self):
+        sess = self._session()
+        for path, text, why in (
+                (('front', 'spring', 'k'), '"soft"', "takes a number"),
+                (('front', 'spring', 'k'), '0', "must be positive"),
+                (('front', 'spring', 'chassis'), '[1, 2]',
+                 "a list of 3 values"),
+                (('vehicle', 'front_fraction'), '1.5', "between 0 and 1"),
+                (('front', '__alignment__', 'camber'), '60',
+                 "within 30 deg"),
+                # A tie rod without a length.
+                (('front', 'links', 'tie_rod', 'upright'),
+                 '[-194.68, 370.0, 308.2529]', "does not assemble"),
+                (('front', 'wheel', 'spin_axis'), '[0, 0, 0]',
+                 "no direction"),
+                (('rear', 'upright', 'mass'), '-1', "must be positive")):
+            with self.assertRaises(ValueError, msg=str(path)) as caught:
+                sess.edit(path, text)
+            self.assertIn(why, str(caught.exception))
+        self.assertEqual(set(), sess.dirty)
+        self.assertEqual({}, sess.axle_raw)
+        self.assertEqual({}, sess.vehicle_raw)
+
+    def test_a_cancelled_edit_is_restored(self):
+        sess = self._session()
+        sess.edit(('vehicle', 'sprung_mass'), '1400')
+        state = sess.edit_state()
+        sess.edit(('front', 'spring', 'k'), '90')
+        sess.edit(('vehicle', 'sprung_mass'), '1300')
+        sess.restore_edits(state)
+        self.assertEqual({('coilover_car', 'vehicle')}, sess.dirty)
+        self.assertEqual(1400, sess.vehicle_data('coilover_car')
+                         ['sprung_mass'])
+        self.assertEqual(
+            60.0, sess.axle_data('coilover_car', 'front')['spring']['k'])
+
+    def test_save_writes_each_part_to_its_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'setup.json')
-            sess.save_setup(path)
-            sess.reset_setup()
-            self.assertEqual({}, sess.setup)
-            sess.load_setup(path)
-            self.assertEqual(80.0, sess.setup['spring_rate'])
-            self.assertEqual(-20.0, sess.setup['ride_height'])
-        # A new model starts from its own file.
-        sess.load_library('five_link_coilover')
-        self.assertEqual({}, sess.setup)
+            sess = _session.SuspensionSession(ENGINE)
+            stem = sess.add_vehicle_file(self._copy(tmp))
+            sess.set_vehicle(stem)
+            front = os.path.join(tmp, 'front.json')
+            self.assertEqual(front, sess.part_file(stem, 'front'))
+            self.assertEqual(stem, sess.part_file(stem, 'vehicle'))
+            sess.edit(('front', 'spring', 'k'), '75')
+            sess.edit(('vehicle', 'cg_height'), '500')
+            self.assertEqual([front, stem], sess.save())
+            self.assertEqual(set(), sess.dirty)
+            with open(front) as fobj:
+                self.assertEqual(75, json.load(fobj)['spring']['k'])
+            with open(stem) as fobj:
+                data = json.load(fobj)
+            self.assertEqual(500, data['cg_height'])
+            # The vehicle file still names its corner files.
+            self.assertEqual('front.json', data['front'])
+            with open(os.path.join(tmp, 'rear.json')) as fobj:
+                self.assertEqual(50.0, json.load(fobj)['spring']['k'])
+            # Another session reads the saved values.
+            other = _session.SuspensionSession(ENGINE)
+            other.add_vehicle_file(stem)
+            self.assertEqual(75.0e3,
+                             other._vehicle(stem, None).front.spring_k)
+            self.assertEqual([], sess.save())
+
+    def test_an_inline_corner_is_saved_in_the_vehicle_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = _session.SuspensionSession(ENGINE)
+            stem = sess.add_vehicle_file(self._copy(tmp, inline_rear=True))
+            sess.set_vehicle(stem)
+            self.assertIsNone(sess.axle_file(stem, 'rear'))
+            self.assertEqual(stem, sess.part_file(stem, 'rear'))
+            sess.edit(('rear', 'spring', 'k'), '44')
+            self.assertEqual([stem], sess.save())
+            with open(stem) as fobj:
+                self.assertEqual(44, json.load(fobj)['rear']['spring']['k'])
+
+    def test_a_child_process_session_has_the_edits(self):
+        sess = self._session()
+        sess.edit(('front', 'spring', 'k'), '120')
+        child = _jobs._rebuild(_jobs.session_state(sess))
+        self.assertEqual('coilover_car', child.vehicle_stem)
+        self.assertEqual(120.0e3,
+                         child._vehicle('coilover_car', None).front.spring_k)
+
+
+@requires_engine
+class VehicleAnalysisTC(unittest.TestCase):
+    """The analyses of the session (validated in the tests of the
+    suspension package)."""
 
     def test_vehicle_setup_and_handling(self):
         sess = _session.SuspensionSession(ENGINE)
@@ -698,12 +355,6 @@ class SetupSheetTC(unittest.TestCase):
         self.assertGreater(ro['front']['roll_stiffness'],
                            ro['front']['roll_stiffness_springs'])
 
-
-@requires_engine
-class LongitudinalTC(unittest.TestCase):
-    """Braking and traction of the session (validated in
-    tests/test_multibody_suspension_longitudinal.py)."""
-
     def test_braking_and_traction(self):
         sess = _session.SuspensionSession(ENGINE)
         out = sess.run_longitudinal('coilover_car', 0.65, 0.0)
@@ -719,88 +370,6 @@ class LongitudinalTC(unittest.TestCase):
         self.assertEqual('front', front['traction']['spins'])
         self.assertLess(front['traction']['limit'],
                         out['traction']['limit'])
-
-
-@requires_engine
-class ModelEditTC(unittest.TestCase):
-    """Editing the model file from the model tree, and the 3D frames of
-    the analyses."""
-
-    def test_edit_keep_and_save(self):
-        sess = _session.SuspensionSession(ENGINE)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'corner.json')
-            sess.load_library('macpherson_coilover')
-            sess.save_model(path)
-            rows = {row[0]: row for row in sess.editable('Forces', 'spring')}
-            self.assertEqual(('spring', 'k'), rows['k'][1])
-            self.assertEqual('N/mm', rows['k'][2])
-            self.assertIn('damper / force', rows)
-            self.assertEqual('N', rows['damper / force'][2])
-            self.assertTrue(sess.edit_model(('spring', 'k'), '75'))
-            self.assertEqual(75e3, sess.base_model.spring_k)
-            self.assertTrue(sess.model_dirty)
-            with open(path) as fobj:
-                self.assertEqual(60.0, json.load(fobj)['spring']['k'])
-            # A link point moves the geometry.
-            link = sess.editable('Links', 'lower_front')
-            self.assertEqual(('links', 'lower_front', 'chassis'), link[0][1])
-            sess.edit_model(link[0][1], '[-17.88, 380.0, 245.7529]')
-            self.assertAlmostEqual(0.380, sess.model().hp[
-                'lower_front_inner'][1])
-            for path_bad, text in ((('spring', 'k'), '"soft"'),
-                                   (link[0][1], '[1, 2]')):
-                with self.assertRaises(ValueError):
-                    sess.edit_model(path_bad, text)
-            sess.save_model()
-            self.assertFalse(sess.model_dirty)
-            with open(path) as fobj:
-                data = json.load(fobj)
-            self.assertEqual(75, data['spring']['k'])
-            self.assertEqual(380.0, data['links']['lower_front']['chassis'][1])
-            # An adjuster item edits the adjuster.
-            adj = sess.editable('Adjusters', 'camber shim')
-            sess.edit_model(adj[0][1], '1.5')
-            self.assertEqual(1.5, sess.adjusters['camber_shim'])
-
-    def test_mode_frames(self):
-        sess = _session.SuspensionSession(ENGINE)
-        sess.load_library('macpherson_coilover')
-        out = sess.mode_frames(400.0, 0, frames=12)
-        self.assertEqual(12, len(out['poses']))
-        modes = sess.run_modal(400.0)['modes']
-        self.assertAlmostEqual(modes[0][1], out['frequency'], places=3)
-        heave = [p['chassis'][0][2] for p in out['poses']]
-        self.assertAlmostEqual(0.025, max(np.abs(heave)), delta=2e-3)
-        self.assertIn('road', out['poses'][0])
-
-
-@requires_engine
-class RideVehicleTC(unittest.TestCase):
-    """The ride and vehicle analyses of the session (the numbers are
-    validated in tests/test_multibody_suspension_ride.py and _car.py)."""
-
-    def test_ride_response_and_time_run(self):
-        sess = _session.SuspensionSession(ENGINE)
-        sess.load_library('macpherson_front')
-        out = sess.run_ride('C', 60.0, 400.0)
-        self.assertTrue(out['completed'], out['message'])
-        st = out['stats']
-        self.assertGreater(st['body_acc'], st['body_acc_w'])
-        self.assertEqual(ENGINE.ride.comfort_reaction(st['body_acc_w']),
-                         st['comfort'])
-        self.assertLess(st['tire_load_ratio'], 0.3)
-        # Per mm of road: the wheel hop peak of the body acceleration.
-        self.assertEqual(len(out['freq']), len(out['body_acc']))
-        peak = out['freq'][int(np.argmax(out['body_acc']))]
-        self.assertTrue(5.0 < peak < 20.0, peak)
-        run = sess.run_ride_time('C', 60.0, 400.0, duration=6.0)
-        self.assertTrue(run['completed'], run['message'])
-        self.assertAlmostEqual(st['body_acc_w'], run['body_acc_w'],
-                               delta=0.2 * st['body_acc_w'])
-        bad = sess.run_ride('J', 60.0, 400.0)
-        self.assertFalse(bad['completed'])
-        self.assertIn("road class", bad['message'])
 
     def test_vehicle_cornering_and_step_steer(self):
         sess = _session.SuspensionSession(ENGINE)
@@ -863,6 +432,91 @@ class LogReplayTC(unittest.TestCase):
         late = sess.run_log_replay('road_car', source, 50.0, 4.0)
         self.assertFalse(late['completed'])
         self.assertIn("no samples", late['message'])
+
+
+@requires_engine
+class SteeredReplayTC(unittest.TestCase):
+    """The front wheels of a log replay follow the steering wheel angle of
+    the log by the steering ratio of the vehicle."""
+
+    AC = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir,
+                      'data', 'multibody', 'ac_synthetic')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.sess = _session.SuspensionSession(ENGINE)
+        self.stem = self.sess.import_ac_vehicle(
+            self.AC, os.path.join(tmp.name, 'synthetic.json'))
+        self.sess.set_vehicle(self.stem)
+        # A 1 Hz steering wheel sine of 40 deg about a sensor zero of 1
+        # deg, logged + to the right; the lateral acceleration is small, so
+        # the body does not roll the wheels (roll steer).
+        self.log = os.path.join(tmp.name, 'steer.csv')
+        with open(self.log, 'w') as fobj:
+            fobj.write("timestamp,speed,lateral_acc,longitudinal_acc,"
+                       "steering_angle\nunix time,m/s,G,G,deg\n"
+                       ",100: gps,200: canbus,200: canbus,200: canbus\n")
+            for k in range(400):
+                turn = math.sin(math.pi * 0.01 * k)
+                fobj.write(f"{1.7e9 + 0.01 * k:.2f},20.0,{0.02 * turn:.5f},"
+                           f"0.0,{1.0 - 40.0 * turn:.4f}\n")
+
+    @staticmethod
+    def _front_wheels(pose):
+        """The mean heading (rad, + left) of the front wheels."""
+        from solvcon.multibody.suspension.metrics import rot
+        angles = []
+        for name in ('front_left', 'front_right'):
+            forward = rot(pose['corners'][name]['upright'][1]) @ [1., 0., 0.]
+            angles.append(math.atan2(forward[1], forward[0]))
+        return 0.5 * sum(angles)
+
+    def test_front_wheels_turn_by_the_steering_ratio(self):
+        out = self.sess.run_log_replay(self.stem, self.log, 0.0, 2.0)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertTrue(out['steered'])
+        # STEER_RATIO of the AC data.
+        self.assertEqual(15.0, out['steer_ratio'])
+        deg = 180.0 / math.pi
+        got = np.array([self._front_wheels(p) for p in out['poses']]) * deg
+        got -= got[0]
+        t = np.asarray(out['pose_times'])
+        # The sign is the one of a_y (+ in a left turn), the zero is gone.
+        want = 40.0 / 15.0 * np.sin(math.pi * t)
+        np.testing.assert_allclose(
+            want, np.interp(t, out['time'], out['wheel_angle']) * deg,
+            atol=0.01)
+        self.assertGreater(got.max(), 2.6)
+        # The wheels of the model are where the steering wheel puts them,
+        # at every frame: no lag and no overshoot of the rack.
+        np.testing.assert_allclose(want, got, atol=0.01)
+
+    def test_a_vehicle_without_the_ratio_is_not_steered(self):
+        sess = self.sess
+        with open(self.stem) as fobj:
+            data = json.load(fobj)
+        del data['steer_ratio']
+        with open(self.stem, 'w') as fobj:
+            json.dump(data, fobj)
+        out = sess.run_log_replay(self.stem, self.log, 0.0, 0.5)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertFalse(out['steered'])
+        self.assertEqual("the vehicle file has no steer_ratio",
+                         out['unsteered'])
+        self.assertEqual(0.0, float(np.abs(out['wheel_angle']).max()))
+        self.assertEqual(0.0, float(np.abs(out['rack']).max()))
+        # The tree shows the missing ratio and takes one.
+        rows = dict((row[0], row) for row in sess.editable('Vehicle',
+                                                           'vehicle data'))
+        self.assertEqual("null", rows['steer_ratio'][3])
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            sess.edit(('vehicle', 'steer_ratio'), '0')
+        sess.edit(('vehicle', 'steer_ratio'), '16')
+        out = sess.run_log_replay(self.stem, self.log, 0.0, 0.5)
+        self.assertTrue(out['steered'])
+        self.assertAlmostEqual(
+            40.0 / 16.0, math.degrees(out['wheel_angle'].max()), places=2)
 
 
 class EngineTC(unittest.TestCase):

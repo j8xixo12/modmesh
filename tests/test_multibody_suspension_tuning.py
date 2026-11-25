@@ -139,6 +139,26 @@ def test_readouts_equal_the_engine_at_ride_height(stem, setup):
                                                   rel=0.06)
 
 
+def test_modes_of_an_overdamped_system():
+    # One mass on a spring and a damper: m x'' + c x' + k x = 0 with the
+    # natural frequency 2 Hz.  The frequency and the damping ratio come
+    # back for a ratio below and above 1, where the eigenvalues are real.
+    omega = 2.0 * math.pi * 2.0
+    for ratio in (0.3, 1.5, 4.0):
+        lam = np.roots([1.0, 2.0 * ratio * omega, omega ** 2])
+        freq, zeta = tuning._modes(lam)
+        assert freq == pytest.approx([2.0], rel=1e-9), ratio
+        assert zeta == pytest.approx([ratio], rel=1e-9), ratio
+    # Two modes, the fast one overdamped: both are there, in ascending
+    # frequency.
+    lam = np.concatenate([np.roots([1.0, 2.0 * 0.3 * omega, omega ** 2]),
+                          np.roots([1.0, 2.0 * 1.5 * 5.0 * omega,
+                                    (5.0 * omega) ** 2])])
+    freq, zeta = tuning._modes(lam)
+    assert freq == pytest.approx([2.0, 10.0], rel=1e-9)
+    assert zeta == pytest.approx([0.3, 1.5], rel=1e-9)
+
+
 def test_lowering_moves_the_geometry():
     # Lowering a MacPherson corner drops its roll center fast and adds
     # negative camber, the known side effect of lowering springs.

@@ -4,7 +4,7 @@
 import math
 import unittest
 import numpy as np
-from solvcon.apps.golf_r.tire import (
+from solvcon.apps.suspension._ac_tire import (
     Tire,
     ac_tire,
     force,

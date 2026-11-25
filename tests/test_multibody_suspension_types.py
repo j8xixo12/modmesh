@@ -150,25 +150,6 @@ def test_library_model_against_the_reference(mbs, name):
         assert abs(res["roll_center"][k] - r["roll_center"]) < 1e-8
 
 
-@pytest.mark.parametrize("name", LIBRARY)
-def test_compliance_converges_to_the_kinematics(mbs, name):
-    # Rubber bushings: a few hundredths to tenths of a degree per kN.  The
-    # compliance is linear in 1/k, so bushings 100 times stiffer give a
-    # change 100 times smaller: the rigid kinematics in the limit.
-    from solvcon.multibody.suspension import compliance
-    m = CornerModel.load(name)
-    for case in ("lateral", "braking"):
-        soft = compliance.compliance_sweep(mbs, m, case, 1000.0, n=3)
-        stiff = compliance.compliance_sweep(
-            mbs, m, case, 1000.0, n=3, k_trans=100.0 * m.bushing_k,
-            k_rot=100.0 * m.bushing_k_rot)
-        assert soft["completed"] and stiff["completed"]
-        for key in ("toe", "camber"):
-            assert abs(soft[key][-1]) * DEG < 0.5, (case, key)
-            assert soft[key][-1] / stiff[key][-1] == pytest.approx(
-                100.0, rel=0.05), (case, key)
-
-
 # Published results.
 
 

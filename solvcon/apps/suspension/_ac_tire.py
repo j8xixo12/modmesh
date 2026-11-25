@@ -1,11 +1,10 @@
 # Copyright (c) 2026, solvcon team <contact@solvcon.net>
 # BSD 3-Clause License, see COPYING
 
-"""The tire of the ``golf_r`` models: the reduced Magic Formula of the
+"""The tire of converted Assetto Corsa data: the reduced Magic Formula of the
 multibody engine (:class:`solvcon.multibody.MagicFormulaTire`).
 
-The bicycle model, the wheel model, and the multibody vehicle use the same
-slip model.  Each direction has the pure-slip curve
+Each direction has the pure-slip curve
 
 .. math::
 
@@ -35,7 +34,7 @@ import numpy as np
 
 from solvcon import multibody
 
-#: Standard gravity in m/s^2, shared by the golf_r models.
+#: Standard gravity in m/s^2.
 GRAVITY = 9.81
 #: The largest driving slip ratio that the force inversion uses.
 MAX_DRIVE_SLIP = 1.0

@@ -168,6 +168,29 @@ def apply(model, setup):
     return m
 
 
+def _modes(lam):
+    """The frequency (Hz) and the damping ratio of each mode of a damped
+    linear system from its eigenvalues, in ascending frequency.
+
+    A complex pair is a mode with the frequency abs(lambda) and the ratio
+    -Re(lambda) / abs(lambda).  An overdamped mode has two real eigenvalues
+    l1, l2 instead: its frequency is sqrt(l1 l2) and its ratio -(l1 + l2) /
+    (2 sqrt(l1 l2)), 1 or more.  The real eigenvalues are paired in the
+    order of their size; this is the mode of a system with one overdamped
+    mode, and an assumption for more.
+    """
+    lam = np.asarray(lam, dtype='complex128')
+    tol = 1e-9 * float(np.max(np.abs(lam)))
+    pairs = [(abs(v), -v.real / abs(v)) for v in lam if v.imag > tol]
+    real = sorted(-v.real for v in lam if abs(v.imag) <= tol)
+    for l1, l2 in zip(real[0::2], real[1::2]):
+        omega = math.sqrt(l1 * l2)
+        pairs.append((omega, 0.5 * (l1 + l2) / omega))
+    pairs.sort()
+    return (np.array([p[0] for p in pairs]) / (2.0 * math.pi),
+            np.array([p[1] for p in pairs]))
+
+
 def readouts(mbs, model, sprung_mass, gravity=9.81, axle_roll=True):
     """The engineering numbers of a corner at its static travel.
 
@@ -186,11 +209,7 @@ def readouts(mbs, model, sprung_mass, gravity=9.81, axle_roll=True):
     first = np.block([[np.zeros((n, n)), np.eye(n)],
                       [-np.linalg.solve(lin.M, lin.K),
                        -np.linalg.solve(lin.M, lin.C)]])
-    lam = np.linalg.eigvals(first)
-    lam = lam[lam.imag > 0.0]
-    lam = lam[np.argsort(np.abs(lam))]
-    freq = np.abs(lam) / (2.0 * math.pi)
-    zeta = -lam.real / np.abs(lam)
+    freq, zeta = _modes(np.linalg.eigvals(first))
     mr = lin.motion_ratio
     curve = model.damper_curve
     if curve is None:
