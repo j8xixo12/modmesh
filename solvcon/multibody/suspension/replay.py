@@ -7,10 +7,10 @@ motion (roll, pitch, heave, wheel travel, tire loads) that the suspension
 gives for the accelerations of a log (for example a RaceChrono export,
 :mod:`.racechrono`).
 
-The vehicle rides on the rig of :func:`suspension.car.steady_state` and
-:func:`suspension.longitudinal.steady_state`, now in time: in the frame of
-the car every body carries the D'Alembert load -m (a_x, a_y) and its
-weight, and the tires carry the reaction at their contact patches:
+The vehicle rides on the rig of :func:`suspension.car.steady_state`, now
+in time: in the frame of the car every body carries the D'Alembert load
+-m (a_x, a_y) and its weight, and the tires carry the reaction at their
+contact patches:
 
 * the side force of each tire is M a_y F_zi / sum F_z (each tire uses the
   same share of its load, as at the fixed point of the steady rig);
@@ -49,12 +49,11 @@ from . import car
 from .metrics import rot
 
 __all__ = [
-    'steer_replay',
+    'RIGID_TIRE',
+    'TOLERANCES',
     'acceleration_replay',
     'compare',
     'patch_support',
-    'RIGID_TIRE',
-    'TOLERANCES',
 ]
 
 #: The frequency (Hz) of the chassis on its support in x, y, and yaw.
@@ -78,7 +77,7 @@ def _smooth(time, values, window):
     if window <= 0.0 or len(time) < 3:
         return np.asarray(values, dtype='float64')
     step = float(np.median(np.diff(time)))
-    n = max(1, int(round(window / step)))
+    n = max(1, round(window / step))
     if n < 2:
         return np.asarray(values, dtype='float64')
     kernel = np.ones(n) / n
@@ -126,13 +125,37 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         y), ``travel`` (m, (n, 4) wheel travel to the body from the start,
         + bump, :data:`car.CORNERS` order), ``loads`` (N, (n, 4)),
         ``support`` (largest support force, N), ``rack`` (m, zeros without
-        one), ``poses`` and ``pose_times``, ``models``
+        one), ``poses`` and ``pose_times``, ``models``. ``lift_time`` is
+        the first wheel lift in seconds from the start or None.
+        ``grip_warning`` reports demand above mu g without limiting it.
+        ``stop_reason`` gives the cause and time of a partial replay.
     """
     time = np.asarray(time, dtype='float64')
-    ax = _smooth(time, np.asarray(ax, dtype='float64'), smooth)
-    ay = _smooth(time, np.asarray(ay, dtype='float64'), smooth)
-    if time.ndim != 1 or len(time) < 2 or np.any(np.diff(time) <= 0.0):
-        raise ValueError("replay: time must increase")
+    if (time.ndim != 1 or len(time) < 2 or not np.isfinite(time).all()
+            or np.any(np.diff(time) <= 0.0)):
+        raise ValueError("replay: time must be finite and increase")
+    record_dt = dt if record_dt is None else float(record_dt)
+    for name, value in (("gravity", gravity), ("dt", dt),
+                        ("pose_dt", pose_dt), ("record_dt", record_dt)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"replay: {name} must be positive and finite")
+    if not math.isfinite(speed) or not math.isfinite(smooth) or smooth < 0:
+        raise ValueError("replay: invalid speed or smoothing window")
+    if not (0 <= brake_bias <= 1 and 0 <= drive_split <= 1):
+        raise ValueError("replay: brake_bias and drive_split require [0, 1]")
+
+    def samples(name, values):
+        values = np.asarray(values, dtype='float64')
+        if values.shape != time.shape:
+            raise ValueError(f"replay: one {name} for each time")
+        if not np.isfinite(values).all():
+            raise ValueError(f"replay: {name} must be finite")
+        return values
+
+    ax = _smooth(time, samples("ax", ax), smooth)
+    ay = _smooth(time, samples("ay", ay), smooth)
+    if rack is not None:
+        rack = samples("rack travel", rack)
     models = car.corner_models(mbs, vm, gravity)
     if rigid_tire:
         models = {name: copy.copy(model) for name, model in models.items()}
@@ -148,9 +171,6 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     damping = (2.0 * mass_total * omega, 2.0 * inertia_z * omega)
     steer = None
     if rack is not None:
-        rack = np.asarray(rack, dtype='float64')
-        if rack.shape != time.shape:
-            raise ValueError("replay: one rack travel for each time")
         # The rack holds its last value past the end (a step may look
         # ahead).  A spline, not a table of straight segments: the
         # acceleration of a table is zero, so the rack of the acceleration
@@ -229,6 +249,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         fz = new
         if done:
             break
+    else:
+        raise RuntimeError("replay: initial load fixed point did not converge")
     s.set_integrator("rk45")
     s.set_tolerances(*TOLERANCES)
     quat0 = np.asarray(s.get_body_quaternions())
@@ -241,30 +263,47 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             "upright"]] - pos[1]))[2]) for name in car.CORNERS])
 
     travel0 = corner_offsets(pos0, quat0)
-    record_dt = dt if record_dt is None else float(record_dt)
-    every = max(1, int(round(record_dt / dt)))
-    pose_every = max(1, int(round(pose_dt / dt)))
+    every = max(1, round(record_dt / dt))
+    pose_every = max(1, round(pose_dt / dt))
     rec = {"time": [], "ax": [], "ay": [], "rack": [], "roll": [],
            "pitch": [], "heave": [], "roll_rate": [], "pitch_rate": [],
            "travel": [], "loads": [], "support": []}
     poses, pose_times = [], []
-    steps = int(math.floor((time[-1] - time[0]) / dt + 1e-9))
+    steps = math.floor((time[-1] - time[0]) / dt + 1e-9)
     t0 = time[0]
+    lift_time = None
+    stop_reason = grip_warning = ""
+    mu = getattr(vm, "mu", None)
     for step in range(steps + 1):
-        t = t0 + step * dt
+        elapsed = step * dt
+        t = t0 + elapsed
         a_x = float(np.interp(t, time, ax))
         a_y = float(np.interp(t, time, ay))
         if step > 0:
             apply(a_x, a_y, fz)
             s.solve()
             fz = loads()
+        if not np.isfinite(fz).all():
+            stop_reason = f"nonfinite tire loads at {elapsed:.3f} s"
+            break
+        lifted = fz <= 0
+        if lift_time is None and lifted.any():
+            lift_time = elapsed
+        if (lifted[0] and lifted[2]) or (lifted[1] and lifted[3]):
+            side = "left" if lifted[0] and lifted[2] else "right"
+            stop_reason = (f"lost support on the {side} side at "
+                           f"{elapsed:.3f} s")
+            break
+        if (mu is not None and not grip_warning
+                and math.hypot(a_x, a_y) > mu * gravity):
+            grip_warning = f"demand exceeds tire grip at {elapsed:.3f} s"
         if 0 == step % every:
             pos = np.asarray(s.get_body_positions())
             quat = np.asarray(s.get_body_quaternions())
             omega = np.asarray(s.get_body_angular_velocities())
             r_ch = rot(quat[1])
             w = r_ch.T @ omega[1]
-            rec["time"].append(t - t0)
+            rec["time"].append(elapsed)
             rec["ax"].append(a_x)
             rec["ay"].append(a_y)
             rec["rack"].append(0.0 if rack is None else float(
@@ -279,10 +318,25 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             sup = mbs.get_force_element_loads(h["chassis_support"])
             rec["support"].append(float(np.linalg.norm(
                 np.asarray(sup["force_j"])[:2])))
-        if 0 == step % pose_every:
-            poses.append(car.vehicle_pose(s, h, follow=True))
-            pose_times.append(t - t0)
+        if step % pose_every == 0 or step % every == 0:
+            pose = car.vehicle_pose(s, h, follow=True)
+            if step % every == 0:
+                last_record_pose = pose
+            if step % pose_every == 0:
+                poses.append(pose)
+                pose_times.append(elapsed)
+    if not poses:
+        raise RuntimeError(f"replay: {stop_reason}")
+    while pose_times[-1] > rec["time"][-1]:
+        poses.pop()
+        pose_times.pop()
+    if pose_times[-1] < rec["time"][-1]:
+        poses.append(last_record_pose)
+        pose_times.append(rec["time"][-1])
     out = {key: np.array(val) for key, val in rec.items()}
+    out["lift_time"] = lift_time
+    out["grip_warning"] = grip_warning
+    out["stop_reason"] = stop_reason
     # The start may be a turn: the angles are from the design pose (the
     # chassis starts level only at a = 0).
     out["roll0"] = car._roll_angle(quat0[1])
@@ -291,207 +345,6 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     out["pose_times"] = np.array(pose_times)
     out["models"] = models
     out["mass"] = total
-    return out
-
-
-#: The speed error gain (1/s) of :func:`steer_replay`.
-SPEED_GAIN = 2.0
-#: The share of the grip left by the side force that the longitudinal
-#: demand may use (an anti-lock and traction control: past the peak a wheel
-#: locks or spins and loses its side force).
-GRIP_SHARE = 0.9
-
-
-def _demand_limit(tire, states):
-    """The largest |F_x / F_z| of an axle: the friction ellipse of each
-    wheel at its side force, the smaller of the two."""
-    limit = math.inf
-    for state in states:
-        fz = float(state["normal_force"])
-        if fz <= 0.0:
-            continue
-        mu_x, mu_y = tire.friction(fz)
-        used = min(1.0, abs(float(state["lateral_force"])) / (mu_y * fz))
-        limit = min(limit, GRIP_SHARE * mu_x * math.sqrt(1.0 - used * used))
-    return 0.0 if math.isinf(limit) else limit
-
-
-def steer_replay(mbs, vm, time, rack, speed, gravity=9.81, dt=1e-3,
-                 brake_bias=0.6, drive_split=0.0, pose_dt=0.02,
-                 record_dt=None, speed_gain=SPEED_GAIN, stop_sideslip=None):
-    """The motion of the vehicle under a measured steering and speed
-    history: the car drives on its tires (the Magic Formula slip forces of
-    :attr:`car.VehicleModel.tires`), open loop in the steering.
-
-    The rack follows ``rack``.  The speed follows ``speed``: the tires take
-    the longitudinal force M (dV/dt + ``speed_gain`` (V - v)), v the speed
-    of the model, as a demand F_x / F_z that is the same for the two
-    wheels of an axle (the force shares their loads: no wheel of an
-    unloaded inside corner locks or spins), the braking force by
-    ``brake_bias`` and the drive force by ``drive_split`` between the
-    axles.  The demand stays inside :data:`GRIP_SHARE` of the friction
-    ellipse of each wheel at its side force (:func:`_demand_limit`); the
-    speed then lags its target.  The tire force acts at the contact patch:
-    right for a brake on the upright; for the drive, the moment of the
-    force about the wheel center goes from the upright to the chassis (the
-    shaft of an inboard differential, as in :func:`acceleration_replay`).
-
-    Nothing steers the car back to the measured path: past the grip of the
-    model tires the run departs from the log (see ``sideslip``).
-
-    :param time: sample times (s, increasing)
-    :param rack: rack travel (m, + steers to the left) at the times
-    :param speed: forward speed (m/s) at the times
-    :param brake_bias: front share of the braking force; None shares it
-        by the axle loads (every tire brakes at the same F_x / F_z)
-    :param drive_split: front share of the drive force; None as above
-    :param stop_sideslip: None, or the sideslip (rad) past which the run
-        stops: the car has left the path of the log
-    :return: dict with ``time``, ``rack`` and ``target_speed`` (the
-        inputs), ``speed`` (m/s), ``yaw_rate`` (rad/s, + to the left),
-        ``ay`` and ``ax`` (m/s^2, the chassis acceleration normal to and
-        along its heading in the road plane), ``sideslip`` (rad),
-        ``roll`` (rad, + right side down), ``pitch`` (rad, + nose down),
-        ``heave`` (m), ``roll_rate`` and ``pitch_rate`` (rad/s about the
-        chassis x and y), ``travel`` (m, (n, 4), + bump), ``loads`` (N,
-        (n, 4)), ``demand`` ((n, 2), F_x / F_z front and rear), ``poses``
-        (following the car) and ``pose_times``, ``models``, and
-        ``departed`` (the time the run stopped at ``stop_sideslip``, else
-        None)
-    """
-    time = np.asarray(time, dtype='float64')
-    rack = np.asarray(rack, dtype='float64')
-    speed = np.asarray(speed, dtype='float64')
-    if time.ndim != 1 or len(time) < 2 or np.any(np.diff(time) <= 0.0):
-        raise ValueError("replay: time must increase")
-    if np.min(speed) <= 0.0:
-        raise ValueError("replay: the speed must stay above zero")
-    t0 = time[0]
-    rel = time - t0
-    # The table holds its last value past the end (a step may look ahead).
-    stamps = [float(v) for v in rel] + [float(rel[-1]) + 1.0]
-    table = [float(v) for v in rack] + [float(rack[-1])]
-    steer = (mbs.DriveFunction.table(stamps, table),
-             mbs.DriveFunction.table(stamps, [-v for v in table]))
-    models = car.corner_models(mbs, vm, gravity)
-    s, h = car.build(mbs, vm, 0.0, gravity, steer_func=steer, dt=dt,
-                     speed=float(speed[0]), with_slip=True, models=models)
-    s.set_integrator("rk45")
-    s.set_tolerances(1e-7, 1e-10)
-    total = sum(mass for _, mass in h["bodies"])
-    tires = [h["tires"][name] for name in car.CORNERS]
-    masses = dict(h["bodies"])
-    uprights = [(num, masses[num]) for num in (
-        h["corners"][name].nums["upright"] for name in car.CORNERS)]
-    rate = np.gradient(speed, rel)
-    pos0 = np.asarray(s.get_body_positions())
-    quat0 = np.asarray(s.get_body_quaternions())
-
-    def corner_offsets(pos, quat):
-        r_ch = rot(quat[1])
-        return np.array([float((r_ch.T @ (pos[h["corners"][name].nums[
-            "upright"]] - pos[1]))[2]) for name in car.CORNERS])
-
-    travel0 = corner_offsets(pos0, quat0)
-    record_dt = dt if record_dt is None else float(record_dt)
-    every = max(1, int(round(record_dt / dt)))
-    pose_every = max(1, int(round(pose_dt / dt)))
-    rec = {key: [] for key in (
-        "time", "rack", "target_speed", "speed", "yaw_rate", "sideslip",
-        "roll", "pitch", "heave", "roll_rate", "pitch_rate", "travel",
-        "loads", "demand", "velocity", "heading")}
-    poses, pose_times = [], []
-    steps = int(math.floor(rel[-1] / dt + 1e-9))
-    states = [mbs.get_tire_state(tire) for tire in tires]
-    fz = np.array([float(state["normal_force"]) for state in states])
-    departed = None
-    for step in range(steps + 1):
-        t = step * dt
-        quat = np.asarray(s.get_body_quaternions())
-        vel = np.asarray(s.get_body_velocities())
-        r_ch = rot(quat[1])
-        heading = r_ch[:2, 0] / np.linalg.norm(r_ch[:2, 0])
-        v_xy = np.asarray(vel[1][:2], dtype="float64")
-        forward = float(v_xy @ heading)
-        if stop_sideslip is not None and abs(math.atan2(
-                float(v_xy[1] * heading[0] - v_xy[0] * heading[1]),
-                forward)) > stop_sideslip:
-            departed = t
-            break
-        target = float(np.interp(t, rel, speed))
-        a_x = float(np.interp(t, rel, rate)) + speed_gain * (target
-                                                             - forward)
-        share = brake_bias if a_x < 0.0 else drive_split
-        if share is None:
-            share = float(fz[0] + fz[1]) / max(float(fz.sum()), 1.0)
-        demand = []
-        pos = np.asarray(s.get_body_positions())
-        along = np.array([heading[0], heading[1], 0.0])
-        shaft = np.zeros(3)
-        for k, part in ((0, share), (2, 1.0 - share)):
-            load = max(float(fz[k] + fz[k + 1]), 1.0)
-            limit = _demand_limit(vm.tire(0 == k), states[k:k + 2])
-            ratio = float(np.clip(total * a_x * part / load, -limit,
-                                  limit))
-            demand.append(ratio)
-            for j in (k, k + 1):
-                mbs.set_tire_longitudinal(tires[j], ratio)
-                num, mass = uprights[j]
-                moment = np.zeros(3)
-                if ratio > 0.0:
-                    # The drive force at the patch, about the wheel center.
-                    moment = np.cross([0.0, 0.0, -pos[num][2]],
-                                      ratio * fz[j] * along)
-                    shaft += moment
-                s.set_applied_load(num, [0.0, 0.0, -mass * gravity],
-                                   list(-moment))
-        s.set_applied_load(1, [0.0, 0.0, -vm.sprung_mass * gravity],
-                           list(shaft))
-        if 0 == step % every:
-            omega = np.asarray(s.get_body_angular_velocities())
-            w = r_ch.T @ omega[1]
-            lateral = np.array([-heading[1], heading[0]])
-            rec["time"].append(t)
-            rec["rack"].append(float(np.interp(t, rel, rack)))
-            rec["target_speed"].append(target)
-            rec["speed"].append(forward)
-            rec["yaw_rate"].append(float(omega[1][2]))
-            rec["sideslip"].append(math.atan2(float(v_xy @ lateral),
-                                              forward))
-            # The angles of the chassis to the road, whatever its heading.
-            rec["roll"].append(float(math.atan2(r_ch[2, 1], r_ch[2, 2])))
-            rec["pitch"].append(float(-math.asin(r_ch[2, 0])))
-            rec["heave"].append(float(pos[1][2] - pos0[1][2]))
-            rec["roll_rate"].append(float(w[0]))
-            rec["pitch_rate"].append(float(w[1]))
-            rec["travel"].append(corner_offsets(pos, quat) - travel0)
-            rec["loads"].append(fz)
-            rec["demand"].append(demand)
-            rec["velocity"].append(v_xy)
-            rec["heading"].append(heading)
-        if 0 == step % pose_every:
-            poses.append(car.vehicle_pose(s, h, follow=True))
-            pose_times.append(t)
-        if step < steps:
-            s.solve()
-            if vm.relaxation_length > 0.0:
-                for tire in tires:
-                    mbs.commit_tire(tire)
-            states = [mbs.get_tire_state(tire) for tire in tires]
-            fz = np.array([float(state["normal_force"])
-                           for state in states])
-    out = {key: np.array(val) for key, val in rec.items()}
-    # The chassis acceleration (central differences of the velocity) along
-    # and normal to the heading.
-    accel = np.gradient(out.pop("velocity"), out["time"], axis=0)
-    heading = out.pop("heading")
-    out["ax"] = np.einsum("ij,ij->i", accel, heading)
-    out["ay"] = (accel[:, 1] * heading[:, 0] - accel[:, 0] * heading[:, 1])
-    out["poses"] = poses
-    out["pose_times"] = np.array(pose_times)
-    out["models"] = models
-    out["mass"] = total
-    out["departed"] = departed
     return out
 
 

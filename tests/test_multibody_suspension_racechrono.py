@@ -36,6 +36,35 @@ def _slalom(t):
     return v, 0.3 * np.sin(math.pi * t)
 
 
+@pytest.mark.parametrize('column, reader', [
+    ('time (kg),lateral_acc (G)', rc.vehicle_motion),
+    ('time (s),lateral_acc (deg)', rc.vehicle_motion),
+    ('time (ms),latitude (m),longitude (deg)', rc.gps_track),
+    ('time (s),latitude,longitude,altitude (ft)', rc.gps_track),
+])
+def test_selected_units_match_channel(tmp_path, column, reader):
+    path = tmp_path / 'units.csv'
+    path.write_text(column + '\n1,2,3,4\n2,3,4,5\n')
+    with pytest.raises(ValueError, match='unit'):
+        reader(rc.read_csv(path))
+
+
+def test_missing_edges_keep_log_clock_and_unused_units(tmp_path):
+    path = tmp_path / 'edges.csv'
+    path.write_text('timestamp,lateral_acc,lateral_acc,gyro_x,other\n'
+                    'unix time,bad,m/s\xb2,\xb0/s,rpm\n'
+                    ',calc,canbus,gyro,\n'
+                    '100,1,,,5\n100.1,1,2,90,5\n100.2,1,4,90,5\n'
+                    '100.3,1,,,5\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    source = next(n for n in motion['notes'] if 'using canbus' in n)
+    assert source.level == 'info'
+    np.testing.assert_allclose(motion['time'], [0, .1, .2, .3])
+    np.testing.assert_equal(motion['ay'], [np.nan, 2, 4, np.nan])
+    np.testing.assert_allclose(motion['roll_rate'],
+                               [np.nan, np.pi / 2, np.pi / 2, np.nan])
+
+
 def test_reads_csv_v3():
     log = rc.read_csv(os.path.join(DATA, 'session_v3.csv'))
     assert 3 == log['format']
@@ -156,6 +185,8 @@ def test_steering_wheel_sign_and_zero():
     assert "steering angle sign from a_y" in notes
     assert "the logged sign is flipped" in notes
     assert "steering angle: zero offset -2.50 deg removed" in notes
+    offset = next(n for n in m['notes'] if 'zero offset' in n)
+    assert offset.level == 'info'
     np.testing.assert_allclose(np.degrees(m['steering_wheel']), wheel,
                                atol=0.01)
     # Without a speed the zero stays as logged.
@@ -210,12 +241,26 @@ def _write_gps_log(path, positions, repeat=1, units=True):
                 k += 1
 
 
+def test_gps_track_laps_use_log_samples_before_gps_filtering(tmp_path):
+    path = tmp_path / 'laps.csv'
+    path.write_text("elapsed_time,latitude,longitude,lap_number\n"
+                    "0.05,24,121,\n"
+                    "53.30516,24,121,1\n"
+                    "54.31,24.1,121,1\n"
+                    "54.32,24.2,121,2\n"
+                    "54.48,,,2\n")
+    laps = rc.gps_track(rc.read_csv(path))['laps']
+    np.testing.assert_allclose(laps, [(1, 53.25516, 54.26),
+                                      (2, 54.27, 54.43)])
+
+
 def test_gps_track_is_the_path_in_metres(tmp_path):
     # LihPao: 24.1 N, 120.9 E.  A circle of 300 m, 72 points.
     positions = _circle((24.1, 120.9), 300.0, 72)
     path = str(tmp_path / 'circle.csv')
     _write_gps_log(path, positions)
     track = rc.gps_track(rc.read_csv(path))
+    assert track['laps'] == []
     assert 72 == len(track['time'])
     np.testing.assert_allclose(track['time'], 0.1 * np.arange(72),
                                atol=1e-6)
@@ -228,6 +273,29 @@ def test_gps_track_is_the_path_in_metres(tmp_path):
     assert abs(track['x'][0]) < 0.01
     assert track['x'][18] == pytest.approx(300.0, abs=0.01)
     assert abs(track['y'][18]) < 0.01
+
+
+def test_gps_track_reads_the_altitude_above_the_lowest_point(tmp_path):
+    positions = _circle((24.1, 120.9), 300.0, 8)
+    heights = [233.0, 231.5, 230.0, 232.0, 236.0, 240.0, 238.0, 235.0]
+    path = str(tmp_path / 'altitude.csv')
+    with open(path, 'w') as fobj:
+        fobj.write("timestamp,latitude,longitude,altitude,lateral_acc\n"
+                   "unix time,deg,deg,m,G\n"
+                   ",100: gps,100: gps,100: gps,calc\n")
+        for k, ((lat, lon), height) in enumerate(zip(positions, heights)):
+            # Each position on two rows: the repeat goes with its height.
+            for half in range(2):
+                fobj.write(f"{1.7e9 + 0.1 * k + 0.05 * half:.2f},{lat:.9f},"
+                           f"{lon:.9f},{height + 5.0 * half:.1f},0.0\n")
+    track = rc.gps_track(rc.read_csv(path))
+    assert 8 == len(track['time'])
+    np.testing.assert_allclose(track['z'], np.array(heights) - 230.0,
+                               atol=1e-9)
+    # A log without the channel has no height.
+    bare = str(tmp_path / 'bare.csv')
+    _write_gps_log(bare, positions)
+    assert rc.gps_track(rc.read_csv(bare))['z'] is None
 
 
 def test_gps_track_drops_repeated_positions_and_reads_degrees(tmp_path):

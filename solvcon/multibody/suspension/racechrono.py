@@ -45,6 +45,8 @@ import numpy as np
 
 __all__ = [
     'ALIASES',
+    'MAX_GAP',
+    'MissingPosition',
     'gps_track',
     'read_csv',
     'vehicle_motion',
@@ -53,10 +55,12 @@ __all__ = [
 #: The names a channel goes by, normalized (see :func:`_key`).
 ALIASES = {
     'time': ('timestamp', 'time', 'elapsed_time'),
+    'lap_number': ('lap_number',),
     'speed': ('speed', 'gps_speed'),
     'bearing': ('bearing', 'heading', 'gps_bearing'),
     'latitude': ('latitude', 'gps_latitude', 'lat'),
     'longitude': ('longitude', 'gps_longitude', 'lon', 'lng'),
+    'altitude': ('altitude', 'gps_altitude', 'elevation'),
     'longitudinal_acc': ('longitudinal_acc', 'longitudinal_acceleration',
                          'longitudinal_g'),
     'lateral_acc': ('lateral_acc', 'lateral_acceleration', 'lateral_g'),
@@ -74,15 +78,34 @@ STANDARD_GRAVITY = 9.80665
 #: :func:`gps_track`.
 EARTH_RADIUS = 6371008.8
 
-#: Unit (normalized) to (scale, offset) into SI.
+#: Do not interpolate across more than one nominal phone GPS period (s).
+MAX_GAP = 1.0
+
+#: Unit (normalized) to scale into SI.
 _UNITS = {
-    '': 1.0, 's': 1.0, 'ms': 1e-3,
+    '': 1.0, 's': 1.0, 'unixtime': 1.0, 'ms': 1e-3,
     'm/s': 1.0, 'km/h': 1.0 / 3.6, 'kph': 1.0 / 3.6, 'mph': 0.44704,
-    'g': STANDARD_GRAVITY, 'm/s2': 1.0, 'm/s^2': 1.0, 'm/s²': 1.0,
-    'deg/s': math.pi / 180.0, '°/s': math.pi / 180.0, 'rad/s': 1.0,
-    'deg': math.pi / 180.0, '°': math.pi / 180.0, 'rad': 1.0,
+    'g': STANDARD_GRAVITY, 'm/s2': 1.0, 'm/s^2': 1.0, 'm/s\xb2': 1.0,
+    'deg/s': math.pi / 180.0, '\xb0/s': math.pi / 180.0, 'rad/s': 1.0,
+    'deg': math.pi / 180.0, '\xb0': math.pi / 180.0, 'rad': 1.0,
     'm': 1.0, 'km': 1e3,
 }
+_CHANNEL_UNITS = {
+    'time': ('s', 'ms', 'unixtime'),
+    'lap_number': (),
+    'speed': ('m/s', 'km/h', 'kph', 'mph'),
+    'altitude': ('m', 'km'),
+    **dict.fromkeys(('latitude', 'longitude', 'bearing', 'steering'),
+                    ('deg', '\xb0', 'rad')),
+    **dict.fromkeys(('lateral_acc', 'longitudinal_acc'),
+                    ('g', 'm/s2', 'm/s^2', 'm/s\xb2')),
+    **dict.fromkeys(('x_rate', 'y_rate', 'z_rate'),
+                    ('deg/s', '\xb0/s', 'rad/s')),
+}
+
+
+class MissingPosition(ValueError):
+    """The log has too few positions for a map."""
 
 
 def _key(name):
@@ -111,7 +134,7 @@ def read_csv(path):
         channel has no sample), ``meta`` (the metadata lines as ``{name:
         value}``), and ``format`` (3 with a units row, else 2)
     :raises ValueError: without a header row that starts with a time
-        column, or with a unit it does not know
+        column. Units are checked when a channel is selected.
     """
     with open(path, newline='', encoding='utf-8-sig') as fobj:
         rows = list(csv.reader(fobj))
@@ -165,14 +188,18 @@ def _find(log, channel, prefer=None):
             if key in ALIASES[channel]]
     if not hits:
         return None
-    if prefer:
-        for j in hits:
-            if prefer in log['columns'][j][2].lower():
-                return j
-    for j in hits:
-        if 'calc' != log['columns'][j][2].strip().lower():
-            return j
-    return hits[0]
+
+    def priority(j):
+        source = log['columns'][j][2].lower()
+        if prefer and prefer in source:
+            return 0
+        return 2 if source == 'calc' else 1
+
+    j = min(hits, key=priority)
+    key, unit, _ = log['columns'][j]
+    if unit and unit.lower().replace(' ', '') not in _CHANNEL_UNITS[channel]:
+        raise ValueError(f"{key}: unsupported unit {unit!r}")
+    return j
 
 
 def _fill(time, values):
@@ -180,7 +207,12 @@ def _fill(time, values):
     good = np.isfinite(values)
     if good.sum() < 2:
         return None
-    return np.interp(time, time[good], values[good])
+    samples = np.flatnonzero(good)
+    filled = np.interp(time, time[good], values[good],
+                       left=np.nan, right=np.nan)
+    for k in np.flatnonzero(np.diff(time[good]) > MAX_GAP):
+        filled[samples[k] + 1:samples[k + 1]] = np.nan
+    return filled
 
 
 #: The smallest |agreement| that sets a sign from the GPS.
@@ -197,6 +229,11 @@ STEER_ZERO_SAMPLES = 100
 def _gps_rate(time, values):
     """The time derivative of a GPS channel from its fixes: the rows that
     repeat the last value until the next fix are left out."""
+    good = np.isfinite(values)
+    if not good.all():
+        rate = np.full_like(values, np.nan)
+        rate[good] = _gps_rate(time[good], values[good])
+        return rate
     keep = np.concatenate([[True], np.diff(values) != 0.0])
     if keep.sum() < 3:
         return np.gradient(values, time)
@@ -226,17 +263,39 @@ def _agreement(a, b):
     return float(a @ b) / den if den > 0.0 else 0.0
 
 
+def _sign_agreement(time, values, reference):
+    good = np.isfinite(values) & np.isfinite(reference)
+    if good.sum() < 2:
+        return None
+    return _agreement(_lowpass(time[good], values[good]),
+                      _lowpass(time[good], reference[good]))
+
+
+class _Info(str):
+    """An informational motion note. Plain strings remain warnings."""
+
+    __slots__ = ()
+    level = 'info'
+
+
 def _signed(time, values, reference, name, what, notes):
     """``values`` with the sign that agrees with ``reference`` (both
     low-passed for the check)."""
-    c = _agreement(_lowpass(time, values), _lowpass(time, reference))
+    c = _sign_agreement(time, values, reference)
+    if c is None:
+        notes.append(f"{name}: insufficient overlap with {what}, "
+                     "the logged sign is kept")
+        return values
     if abs(c) < MIN_AGREEMENT:
         notes.append(f"{name}: the agreement with {what} is weak ({c:+.2f}); "
                      "the logged sign is kept")
         return values
-    notes.append(f"{name} sign from {what} (agreement {abs(c):.2f}"
-                 + (", the logged sign is flipped)" if c < 0.0 else ")"))
-    return -values if c < 0.0 else values
+    message = f"{name} sign from {what} (agreement {abs(c):.2f}"
+    if c < 0.0:
+        notes.append(message + ", the logged sign is flipped)")
+        return -values
+    notes.append(_Info(message + ")"))
+    return values
 
 
 def _steering(time, wheel, ay, speed, notes):
@@ -253,7 +312,7 @@ def _steering(time, wheel, ay, speed, notes):
         notes.append("steering angle: no speed, the logged zero is kept")
         return wheel
     a_max, v_min = STEER_ZERO_RANGE
-    lin = (np.abs(ay) < a_max) & (speed > v_min)
+    lin = np.isfinite(wheel) & (np.abs(ay) < a_max) & (speed > v_min)
     if lin.sum() < STEER_ZERO_SAMPLES:
         notes.append("steering angle: too few samples in the linear range, "
                      "the logged zero is kept")
@@ -261,9 +320,9 @@ def _steering(time, wheel, ay, speed, notes):
     fit = np.linalg.lstsq(np.column_stack(
         [ay[lin] / speed[lin] ** 2, np.ones(int(lin.sum()))]), wheel[lin],
         rcond=None)[0]
-    notes.append(f"steering angle: zero offset "
-                 f"{math.degrees(fit[1]):+.2f} deg removed (fit against "
-                 "the path curvature)")
+    notes.append(_Info(
+        f"steering angle: zero offset {math.degrees(fit[1]):+.2f} deg "
+        "removed (fit against the path curvature)"))
     return wheel - fit[1]
 
 
@@ -275,6 +334,8 @@ def _samples(log):
     good = np.isfinite(time[order])
     order = order[good]
     time = time[order]
+    if not len(time):
+        raise ValueError("the log has no finite timestamps")
     keep = np.concatenate([[True], np.diff(time) > 0.0])
     return order[keep], time[keep]
 
@@ -289,38 +350,64 @@ def gps_track(log):
     north; on the few kilometres of a circuit its error is far below the
     accuracy of a GPS fix.
 
+    The height is the GPS altitude above the lowest point of the path.  A
+    GPS altitude is several times less accurate than the position: it shows
+    the rise and fall of a circuit, not the camber of a corner.
+
     :return: dict with ``time`` (s from the first sample of the log, the
-        time of :func:`vehicle_motion`), ``x``, and ``y`` (m)
+        time of :func:`vehicle_motion`), ``x``, ``y`` (m), and ``z`` (m
+        above the lowest point; None without an altitude channel). ``laps``
+        lists (number, first sample, last sample) in seconds from log start.
     :raises ValueError: without a latitude and a longitude channel, or with
         fewer than two positions
     """
     columns = [_find(log, name) for name in ('latitude', 'longitude')]
     if None in columns:
-        raise ValueError("the log has no GPS position (latitude and "
-                         "longitude)")
+        raise MissingPosition("the log has no GPS position (latitude and "
+                              "longitude)")
     order, time = _samples(log)
     start = time[0]
+    laps = []
+    column = _find(log, 'lap_number')
+    if column is not None:
+        numbers = log['data'][column][order]
+        changes = np.flatnonzero(numbers[1:] != numbers[:-1]) + 1
+        for first, stop in zip(np.r_[0, changes], np.r_[changes, len(time)]):
+            number = float(numbers[first])
+            if number.is_integer() and stop - first >= 2:
+                laps.append((int(number), float(time[first] - start),
+                             float(time[stop - 1] - start)))
+
     angles = []
     for j in columns:
         values = log['data'][j][order]
         # read_csv gives rad for a unit it knows; a position without a
         # unit is in degrees.
-        unit = log['columns'][j][1].lower().replace(' ', '')
-        angles.append(values if unit in ('deg', '°', 'rad')
-                      else np.radians(values))
+        angles.append(values if log['columns'][j][1] else np.radians(values))
     lat, lon = angles
     good = np.isfinite(lat) & np.isfinite(lon)
+    column = _find(log, 'altitude')
+    height = None
+    if column is not None:
+        height = log['data'][column][order]
+        if not np.isfinite(height[good]).all():
+            height = None
     time, lat, lon = time[good], lat[good], lon[good]
+    if height is not None:
+        height = height[good]
     if len(time):
         fix = np.concatenate([[True], (np.diff(lat) != 0.0)
                               | (np.diff(lon) != 0.0)])
         time, lat, lon = time[fix], lat[fix], lon[fix]
+        if height is not None:
+            height = height[fix]
     if len(time) < 2:
-        raise ValueError("the log has fewer than two GPS positions")
+        raise MissingPosition("the log has fewer than two GPS positions")
     lat0, lon0 = float(np.mean(lat)), float(np.mean(lon))
-    return {'time': time - start,
+    return {'time': time - start, 'laps': laps,
             'x': EARTH_RADIUS * math.cos(lat0) * (lon - lon0),
-            'y': EARTH_RADIUS * (lat - lat0)}
+            'y': EARTH_RADIUS * (lat - lat0),
+            'z': None if height is None else height - float(height.min())}
 
 
 def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
@@ -342,7 +429,8 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
         (m/s^2), and when present ``speed`` (m/s), ``roll_rate``,
         ``pitch_rate``, ``yaw_rate`` (rad/s, about the vehicle x, y, z),
         ``gps_yaw_rate``, ``steering_wheel`` (rad, + to the left, see
-        :func:`_steering`); and ``notes`` (list of str)
+        :func:`_steering`); and ``notes`` (list of str). Missing edges
+        and gaps longer than :data:`MAX_GAP` remain NaN.
     :raises ValueError: without a time or a lateral acceleration channel
     """
     data = log['data']
@@ -356,9 +444,9 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
         sources = [src for key, _, src in log['columns']
                    if key in ALIASES[name]]
         if len(sources) > 1:
-            notes.append(f"{name}: {len(sources)} columns "
-                         f"({', '.join(sources)}); using "
-                         f"{log['columns'][j][2]}")
+            notes.append(_Info(f"{name}: {len(sources)} columns "
+                               f"({', '.join(sources)}); using "
+                               f"{log['columns'][j][2]}"))
         values = data[j][order].copy()
         if 'bearing' == name:
             # Unwrap before the gaps are filled: 359 deg to 1 deg is +2.
@@ -402,15 +490,17 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
         if axis in rates:
             out[name] = sign * rates[axis]
     if 'yaw_rate' in out and 'gps_yaw_rate' in out:
-        c = _agreement(_lowpass(time, out['yaw_rate']),
-                       _lowpass(time, out['gps_yaw_rate']))
-        if c < 0.0:
+        c = _sign_agreement(time, out['yaw_rate'], out['gps_yaw_rate'])
+        if c is None:
+            notes.append("gyro yaw rate: insufficient overlap with GPS")
+        elif c < 0.0:
             notes.append(f"the gyro yaw rate opposes the GPS one "
                          f"(correlation {c:.2f}): check gyro_axes and "
                          "gyro_signs")
         else:
-            notes.append(f"gyro yaw rate matches the GPS one (correlation "
-                         f"{c:.2f})")
+            message = ("gyro yaw rate matches the GPS one "
+                       f"(correlation {c:.2f})")
+            notes.append(_Info(message) if c >= MIN_AGREEMENT else message)
     if rates:
         notes.append(f"gyro axes (device axes along vehicle x, y, z): "
                      f"{gyro_axes}, signs {gyro_signs} (assumed)")

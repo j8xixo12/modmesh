@@ -5,22 +5,13 @@
 """The replay of a measured acceleration history on the full vehicle
 (``suspension.replay``).
 
-* A slow ramp to a steady turn, braking, or traction gives the roll, the
-  pitch, the travel, and the tire loads of the steady rigs
-  (``car.steady_state``, ``longitudinal.steady_state``; the lateral one
-  meets the roll center model of Milliken, RCVD Ch. 18).
+* A slow ramp to a steady turn gives the roll, the travel, and the tire
+  loads of the steady rig (``car.steady_state``; it meets the roll center
+  model of Milliken, RCVD Ch. 18).
 * With the contact patches held sideways, a step of a_y rings at the
   natural frequency of the roll model, omega^2 = (K_phi - W_s h') / (I_xx
   + m_s h'^2), with K_phi and h' of ``car.closed_form``.
 * ``compare`` recovers the gain and the delay of a scaled, shifted rate.
-
-The replay of a measured steering and speed history (``steer_replay``):
-
-* Without the speed control it is the step steer of ``car.step_steer``.
-* The speed follows a braking and a traction ramp; the pitch and the tire
-  loads meet the longitudinal rig, and the car stays straight (the
-  longitudinal tire force is along the travel on both sides).
-* A demand past the grip does not lock a wheel; a spin stops the run.
 """
 
 import math
@@ -29,7 +20,7 @@ import numpy as np
 import pytest
 
 from solvcon import multibody
-from solvcon.multibody.suspension import car, longitudinal, replay
+from solvcon.multibody.suspension import car, replay
 from solvcon.multibody.suspension.metrics import rot
 
 G = 9.81
@@ -52,20 +43,6 @@ def test_slow_turn_meets_the_steady_rig(road_car):
     np.testing.assert_allclose(run["loads"][-1], ss["loads"][-1], rtol=0.01)
     # The support carries next to nothing of the 7.9 kN side force.
     assert run["support"].max() < 100.0
-
-
-@pytest.mark.parametrize("a, share", [(-0.5, 0.65), (0.3, 0.0)])
-def test_slow_braking_and_traction_meet_the_longitudinal_rig(road_car, a,
-                                                             share):
-    run = replay.acceleration_replay(
-        multibody, road_car, RAMP, np.array([0.0, 0.0, a, a]) * G,
-        np.zeros(4), brake_bias=share, drive_split=share)
-    st = longitudinal.steady_state(multibody, road_car, [0.0, a],
-                                   brake_bias=share, drive_split=share)
-    assert run["pitch"][-1] - run["pitch0"] == pytest.approx(
-        st["pitch"][-1], rel=0.01)
-    np.testing.assert_allclose(run["travel"][-1], st["travel"][-1],
-                               atol=1e-4)
 
 
 def _roll_frequency(run):
@@ -214,75 +191,64 @@ def test_compare_recovers_gain_and_delay():
     assert (flat["correlation"], flat["lag"]) == (0.0, 0.0)
 
 
-def test_steer_replay_without_speed_control_is_the_step_steer(road_car):
-    t = np.linspace(0.0, 2.0, 201)
-    rack = 0.004 * np.clip((t - 0.5) / 0.2, 0.0, 1.0)
-    run = replay.steer_replay(multibody, road_car, t, rack, 30.0 + 0.0 * t,
-                              speed_gain=0.0)
-    ref = car.step_steer(multibody, road_car, 30.0, 0.004, duration=2.0)
-    assert run["departed"] is None
-    assert np.abs(run["demand"]).max() < 1e-12
-    assert run["yaw_rate"][-1] == pytest.approx(ref["yaw_rate"][-1],
-                                                rel=1e-9)
-    # The speed along the heading: the step steer gives the whole speed.
-    assert run["speed"][-1] == pytest.approx(
-        ref["speed"][-1] * math.cos(run["sideslip"][-1]), rel=1e-6)
-    # The lateral acceleration is V r in the settled turn.
-    assert run["ay"][-20:].mean() == pytest.approx(
-        (run["speed"] * run["yaw_rate"])[-20:].mean(), rel=0.02)
+def test_lift_precedes_loss_of_support(road_car):
+    run = replay.acceleration_replay(
+        multibody, road_car, [12., 13.], [0., 0.], [0., 3 * G],
+        record_dt=0.006, pose_dt=0.02)
+    assert 0 < run["lift_time"] < run["time"][-1] < 1
+    assert "support" in run["stop_reason"]
+    assert run["stop_reason"].endswith(" s")
+    assert run["pose_times"][-1] == run["time"][-1]
     assert len(run["poses"]) == len(run["pose_times"])
+    assert np.all(run["loads"][:, [0, 2]].max(axis=1) > 0)
+    np.testing.assert_allclose(run["ay"], run["time"] * 3 * G)
 
 
-def test_steer_replay_follows_the_speed(road_car):
-    t = np.linspace(0.0, 7.0, 351)
-    speed = (30.0 - 12.0 * np.clip((t - 1.0) / 2.0, 0.0, 1.0)
-             + 4.0 * np.clip((t - 4.0) / 2.0, 0.0, 1.0))
-    run = replay.steer_replay(multibody, road_car, t, np.zeros_like(t),
-                              speed, brake_bias=0.6, drive_split=0.0,
-                              record_dt=0.02)
-    assert np.abs(run["speed"] - run["target_speed"]).max() < 0.05
-    # Both sides brake: the car stays straight.
-    assert np.abs(run["sideslip"]).max() < 1e-6
-    assert np.abs(run["yaw_rate"]).max() < 1e-6
-    rig = longitudinal.steady_state(multibody, road_car,
-                                    [0.0, -6.0 / G, 2.0 / G],
-                                    brake_bias=0.6, drive_split=0.0)
-    rest = (run["time"] > 0.5) & (run["time"] < 0.9)
-    for k, (lo, hi, a) in enumerate(((2.5, 2.95, -6.0), (5.5, 5.95, 2.0))):
-        part = (run["time"] > lo) & (run["time"] < hi)
-        assert run["ax"][part].mean() == pytest.approx(a, abs=0.02)
-        np.testing.assert_allclose(run["loads"][part].mean(axis=0),
-                                   rig["loads"][k + 1], rtol=0.015)
-        # The pitch from rest: the brake at the patch, the drive through
-        # the shaft (the anti-squat of the rig).
-        pitch = run["pitch"][part].mean() - run["pitch"][rest].mean()
-        assert pitch == pytest.approx(rig["pitch"][k + 1], rel=0.05)
+def test_grip_warning_keeps_the_demand(road_car, monkeypatch):
+    monkeypatch.setattr(road_car, "mu", 0.1)
+    run = replay.acceleration_replay(
+        multibody, road_car, [0., 0.02], [0., 0.], [0., 2.])
+    assert run["grip_warning"]
+    assert run["ay"][-1] == 2.
+    assert run["lift_time"] is None
+    assert not run["stop_reason"]
 
 
-def test_steer_replay_keeps_the_demand_inside_the_grip(road_car):
-    # 2 g of braking asked for: the tires give what they have, no wheel
-    # locks (a locked axle would drop to the sliding level and the car
-    # would turn), and every tire brakes at the same F_x / F_z.
-    t = np.linspace(0.0, 2.0, 101)
-    speed = 40.0 - 2.0 * G * np.clip(t - 0.5, 0.0, 1.0)
-    run = replay.steer_replay(multibody, road_car, t, np.zeros_like(t),
-                              speed, brake_bias=None, record_dt=0.02)
-    part = (run["time"] > 1.0) & (run["time"] < 1.4)
-    mu = road_car.tire(True).friction(4000.0)[0]
-    assert -mu * G < run["ax"][part].mean() < -0.7 * mu * G
-    np.testing.assert_allclose(run["demand"][part, 0],
-                               run["demand"][part, 1], rtol=0.1)
-    assert np.abs(run["sideslip"]).max() < 1e-6
+@pytest.mark.parametrize("options", [
+    {"time": [0., np.nan]}, {"ax": [0.]}, {"ay": [np.inf, 0.]},
+    {"rack": [0., np.nan]}, {"dt": 0.}, {"record_dt": -1.},
+    {"pose_dt": np.inf}, {"brake_bias": 1.1}, {"drive_split": -0.1},
+    {"gravity": 0.}, {"speed": np.nan}, {"smooth": -1.},
+])
+def test_invalid_replay_input(road_car, options):
+    inputs = {"time": [0., 0.02], "ax": [0., 0.], "ay": [0., 0.]}
+    with pytest.raises(ValueError, match="replay"):
+        replay.acceleration_replay(multibody, road_car, **(inputs | options))
 
 
-def test_steer_replay_stops_at_a_spin(road_car):
-    t = np.linspace(0.0, 4.0, 201)
-    rack = 0.03 * np.clip((t - 0.5) / 0.2, 0.0, 1.0)
-    run = replay.steer_replay(multibody, road_car, t, rack, 35.0 + 0.0 * t,
-                              record_dt=0.02,
-                              stop_sideslip=math.radians(15.0))
-    assert run["departed"] is not None and run["departed"] < 4.0
-    assert run["time"][-1] <= run["departed"]
-    assert abs(run["sideslip"][-1]) < math.radians(16.0)
+def test_start_loads_must_converge(road_car, monkeypatch):
+    forces = iter(([3000.] * 4 + [4000.] * 4) * 15)
+    monkeypatch.setattr(multibody, "get_tire_state",
+                        lambda tire: {"normal_force": next(forces)})
+    with pytest.raises(RuntimeError, match="fixed point"):
+        replay.acceleration_replay(multibody, road_car, [0., 0.001],
+                                   [0., 0.], [0., 0.])
+
+
+def test_solver_failure_is_not_a_partial_replay(road_car, monkeypatch):
+    build = car.build
+
+    def fail(system):
+        raise RuntimeError("unexpected solver failure")
+
+    def build_with_failure(*args, **kwargs):
+        system, handles = build(*args, **kwargs)
+        monkeypatch.setattr(type(system), "solve", fail)
+        return system, handles
+
+    monkeypatch.setattr(car, "build", build_with_failure)
+    with pytest.raises(RuntimeError, match="unexpected solver failure"):
+        replay.acceleration_replay(multibody, road_car, [0., 0.02],
+                                   [0., 0.], [0., 0.])
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
