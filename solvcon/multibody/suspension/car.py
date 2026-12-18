@@ -57,7 +57,6 @@ __all__ = [  # noqa: F822
     'closed_form',
     'axle_loads',
     'corner_models',
-    'handling_diagram',
     'kinematic_steer',
     'peak_slip_angle',
     'step_steer',
@@ -501,7 +500,7 @@ def _roll_angle(quat):
 
 
 def steady_state(mbs, vm, accelerations_g=(0.0, 0.1, 0.2, 0.3),
-                 gravity=9.81, rtol=1e-4, partial=False):
+                 gravity=9.81, rtol=1e-4):
     """The vehicle in steady turns (left, a_y > 0) at lateral
     accelerations given in g.
 
@@ -523,10 +522,7 @@ def steady_state(mbs, vm, accelerations_g=(0.0, 0.1, 0.2, 0.3),
         ``lltd`` (front share of the load transfer), ``roll_steer`` (front,
         rear axle steer per g, rad/g, + into the turn: the slope of the
         wheel angles weighted by the cornering stiffness at the wheel
-        loads, so it holds the static toe under load transfer); with
-        ``partial``
-        the turns up to the first one the rig cannot balance, and
-        ``failed_at`` (g) that one (None when all are solved); ``poses``,
+        loads, so it holds the static toe under load transfer); ``poses``,
         the :func:`vehicle_pose` of each turn, and ``models``, the corner
         models
     """
@@ -589,20 +585,13 @@ def steady_state(mbs, vm, accelerations_g=(0.0, 0.1, 0.2, 0.3),
                            f"{a:g} g")
 
     last = 0.0
-    failed_at = None
     solved = []
     for a in accelerations_g:
         # Continuation in steps of at most MAX_STEP_G from the last turn.
         count = max(1, int(math.ceil(abs(a - last) / MAX_STEP_G)))
-        try:
-            for step in range(1, count + 1):
-                loads, side = settle(last + (a - last) * step / count)
-                guess = loads
-        except RuntimeError:
-            if not partial:
-                raise
-            failed_at = a
-            break
+        for step in range(1, count + 1):
+            loads, side = settle(last + (a - last) * step / count)
+            guess = loads
         last = a
         solved.append(a)
         guess = loads
@@ -625,7 +614,6 @@ def steady_state(mbs, vm, accelerations_g=(0.0, 0.1, 0.2, 0.3),
         poses.append(vehicle_pose(s, h))
     out = {key: np.array(val) for key, val in rows.items()}
     out["a_y"] = np.asarray(solved, dtype="float64")
-    out["failed_at"] = failed_at
     out["poses"] = poses
     out["models"] = models
     loads = out["loads"]
@@ -947,96 +935,6 @@ def tire_side_force(vm, front, slip, load):
     tire = vm.tire(front)
     angle = min(abs(slip), peak_slip_angle(tire))
     return math.copysign(-tire.force(load, 0.0, angle)[1], slip)
-
-
-def _axle_capacity(vm, front, loads):
-    """The largest side force (N) of an axle: the lateral peaks."""
-    tire = vm.tire(front)
-    return sum(tire.friction(max(float(fz), 0.0))[1] * max(float(fz), 0.0)
-               for fz in loads)
-
-
-def _axle_slip(vm, front, force, loads, angles):
-    """The axle slip x (rad) with sum F(x + wheel angle, F_z) = ``force``,
-    or None past the grip of the axle."""
-    def total(x):
-        return sum(tire_side_force(vm, front, x + psi, fz)
-                   for fz, psi in zip(loads, angles))
-
-    hi = peak_slip_angle(vm.tire(front)) + max(abs(a) for a in angles)
-    if total(hi) < force:
-        return None
-    lo = -hi
-    for _ in range(80):
-        mid = 0.5 * (lo + hi)
-        if total(mid) < force:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
-
-
-def handling_diagram(mbs, vm, accelerations_g=None, gravity=9.81):
-    """The steady-state handling of the vehicle with the nonlinear tire
-    (Pacejka 2012, Sec. 1.3; Milliken & Milliken, RCVD Ch. 5).
-
-    At each lateral acceleration the steady-state rig gives the wheel loads
-    and the wheel angles (static toe and roll steer).  Each axle needs the
-    side force W a_y; its slip x solves sum F(x + psi_i, F_zi) = W a_y.  The
-    understeer angle is delta - L / R = x_f - x_r; its slope at a_y -> 0 is
-    the understeer gradient.  The first axle that cannot carry its force
-    sets the limit: the front (the car pushes) or the rear (it spins).
-
-    :return: dict with ``a_y`` (g), ``understeer_angle`` (rad), ``slip``
-        (front, rear, rad), ``grip_use`` (front, rear: the side force over
-        the peak force of the axle), ``limit`` (g, where the busier axle
-        reaches its grip), ``limited_by`` ("front": the car pushes, "rear":
-        it spins, "lift-off": an inner wheel leaves the road first), and
-        the steady state ``steady``
-    """
-    if accelerations_g is None:
-        accelerations_g = list(np.round(np.arange(0.0, 1.21, 0.05), 3))
-    w_f, w_r = axle_loads(vm, gravity)
-    # The rig marches by continuation and stops where it cannot balance
-    # the turn (a wheel off the ground).
-    steady = steady_state(mbs, vm, accelerations_g, gravity, partial=True)
-    ays, under, slips, usage = [], [], [], []
-    limited_by = None
-    for k, a in enumerate(steady["a_y"]):
-        loads = steady["loads"][k]
-        angles = steady["wheel_angle"][k]
-        # The grip each axle uses: its side force over the sum of the peak
-        # forces mu(F_z) F_z of its tires.
-        use = (w_f * a / _axle_capacity(vm, True, loads[:2]),
-               w_r * a / _axle_capacity(vm, False, loads[2:]))
-        x_f = _axle_slip(vm, True, w_f * a, loads[:2], angles[:2])
-        x_r = _axle_slip(vm, False, w_r * a, loads[2:], angles[2:])
-        if x_f is None or x_r is None:
-            limited_by = "front" if x_f is None else "rear"
-            usage.append(use)
-            break
-        ays.append(float(a))
-        under.append(x_f - x_r)
-        slips.append((x_f, x_r))
-        usage.append(use)
-    if limited_by is None and steady.get("failed_at") is not None:
-        limited_by = "lift-off"
-    # The limit: where the busier axle reaches its grip, between the last
-    # two accelerations (the grip use is near linear there).
-    limit = ays[-1] if ays else 0.0
-    if len(usage) >= 2:
-        busy = [max(u) for u in usage]
-        a_all = list(steady["a_y"][:len(usage)])
-        if busy[-1] >= 1.0 > busy[-2]:
-            frac = (1.0 - busy[-2]) / (busy[-1] - busy[-2])
-            limit = a_all[-2] + frac * (a_all[-1] - a_all[-2])
-        if limited_by is None and busy[-1] >= 1.0:
-            limited_by = "front" if usage[-1][0] >= usage[-1][1] \
-                else "rear"
-    return {"a_y": np.array(ays), "understeer_angle": np.array(under),
-            "slip": np.array(slips),
-            "grip_use": np.array(usage[:len(ays)]), "limit": limit,
-            "limited_by": limited_by, "steady": steady}
 
 
 def axle_loads(vm, gravity=9.81):
