@@ -3,8 +3,8 @@
 
 
 """
-The suspension of a full vehicle: handling, braking and traction, and the
-replay of a driving log on the multibody model.
+The suspension of a full vehicle: its setup and the replay of a driving
+log on the multibody model.
 
 The session holds the vehicle and its analyses without Qt, so a script or a
 test runs what the GUI behind the pilot toggle shows.

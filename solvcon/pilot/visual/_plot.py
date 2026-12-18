@@ -299,7 +299,11 @@ class LinePlotWidget(QWidget):
         event.accept()
 
     def paintEvent(self, event):
-        painter = QPainter(self)
+        self._paint(QPainter(self))
+
+    def _paint(self, painter):
+        """Paint the plot with ``painter`` (on the widget, or on an image
+        of its size)."""
         painter.setRenderHint(QPainter.Antialiasing, True)
         ink = self.palette().windowText().color()
         rect = self._lineplot_rect()

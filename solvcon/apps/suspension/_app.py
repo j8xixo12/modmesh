@@ -7,16 +7,24 @@ The vehicle suspension app on App > Vehicle suspension.
 
 The app lays the vehicle out as the pilot does a domain: the 3D view in the
 MDI area, the model tree docked on the left, the properties of the picked
-item on the right, and the vehicle analyses with the messages below.  It
-reads every result from a :class:`~._session.SuspensionSession` and moves
-the 3D pose and the plot cursors together.
+item and the map of the driving log on the right, and the vehicle analyses
+with the messages below.  It reads every result from a
+:class:`~._session.SuspensionSession`, keeps the last result of each
+vehicle (:class:`~._results.ResultStore`), and moves the
+3D pose and the plot cursors together along a
+:class:`~._timeline.Timeline`.
+
+A result stays in sight when an input changes: it is marked as the result
+of other inputs until the analysis runs again.
 """
 
+import json
 import os
 import time
 
 import numpy as np
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog,
                                QLabel, QMessageBox)
 
@@ -25,8 +33,10 @@ from ...pilot import base
 from . import _engine
 from . import _jobs
 from . import _panel
+from . import _results
 from . import _scene
 from . import _session
+from . import _timeline
 from . import _view
 from . import _window
 
@@ -69,8 +79,6 @@ class SuspensionApp(base.PilotFeature):
         #: the 3D name of its link, or None.
         self._picked = None
         self.selected = None
-        #: The understeer gradient of each vehicle the Vehicle tab solved.
-        self._understeer = {}
         #: Run the vehicle analyses in a child process (the window stays
         #: live and a run can be cancelled); False runs them in place.
         self.background = True
@@ -82,9 +90,29 @@ class SuspensionApp(base.PilotFeature):
         self.job_timer.timeout.connect(self._job_tick)
         #: The corner geometries the 3D view is built for.
         self._shown = ()
-        #: The 3D frames of the last analysis: ``[(label, geometries,
-        #: pose, overlays)]``.
+        #: The last result of each vehicle.
+        self.results = _results.ResultStore()
+        #: Whether the 3D view and the timeline show the result of the
+        #: picked vehicle, and not its design pose.
+        self.active = False
+        #: The 3D frames of the result in sight: ``[(label, geometries,
+        #: pose, overlays)]``, and their times.
         self.frames = []
+        self.timeline = _timeline.Timeline()
+        #: The frames built for a result: ``{stem: (result, frames,
+        #: times, first index)}``.
+        self._animations = {}
+        #: The run inputs the tab shows (:meth:`_window.VehicleTab.inputs`)
+        #: and the vehicle they are of (None: the tab is new).
+        self._inputs = {}
+        self._inputs_of = None
+        #: What each vehicle had when another was picked: ``{stem: (input
+        #: state, inputs)}``.
+        self._left = {}
+        self._drawn = None
+        self._last_tick = 0.0
+        self._shortcuts = []
+        self._corner = None
         #: The body shell of the picked vehicle (see
         #: :meth:`_view.SuspensionView.set_shell`) and its design pose
         #: frame ``(stem, frame)``, or None.
@@ -93,16 +121,33 @@ class SuspensionApp(base.PilotFeature):
         self.anim_timer = QTimer()
         self.anim_timer.timeout.connect(self._anim_tick)
 
-    #: The period of a played frame, in ms.
-    ANIM_MS = 60
-    #: The note of results a change of the vehicle dropped.
+    #: The period of the playback clock, in ms: one display frame.  The
+    #: time of the result moves with the wall clock, so a frame that takes
+    #: longer to draw is followed by a later one, not by the next one.
+    ANIM_MS = 16
+    #: The note of a run a change of the vehicle data stopped.
     VEHICLE_CHANGED = "the vehicle changed: run the analysis again"
+    #: The width (pixels) of the tree and of the right column, and the
+    #: share of the window height the analyses take.
+    #: The widths of the model tree, properties and replay map:
+    #: shares of the window width, within limits (pixels).  A narrow
+    #: window keeps the width for the analyses.
+    TREE_WIDTH = (0.13, 170, 250)
+    SIDE_WIDTH = (0.20, 240, 380)
+    MAP_WIDTH = (0.30, 300, 640)
+    ANALYSIS_SHARE = 0.45
+    #: The analyses get this much (pixels) over their least height where
+    #: the window allows: the second plot, both legends and the readouts.
+    ANALYSIS_ROOM = 225
+    #: The window leaves this much height (pixels) to the menus and the 3D
+    #: view.
+    VIEW_HEIGHT_MIN = 260
 
     def populate_menu(self):
         self.add_action(
             "App", text=self.TITLE,
-            tip="The suspension of a full vehicle: handling, braking, and "
-                "the replay of a driving log",
+            tip="The suspension of a full vehicle: the setup and the "
+                "replay of a driving log",
             func=self.open, id="app.suspension", weight=20)
 
     def open(self):
@@ -152,7 +197,7 @@ class SuspensionApp(base.PilotFeature):
             self.error_label = label
         else:
             self.error_label.setText(text)
-        self._pycon.writeToHistory(f"suspension: {message}\n")
+        self._write_message(f"suspension: {message}\n")
 
     def _on_error_closed(self):
         self.error_window = None
@@ -160,20 +205,18 @@ class SuspensionApp(base.PilotFeature):
         self._error_filter = None
 
     def _build_docks(self):
-        handlers = {'vehicle': self.on_vehicle,
-                    'step_steer': self.on_step_steer,
-                    'vehicle_picked': self.on_vehicle_picked,
+        handlers = {'vehicle_picked': self.on_vehicle_picked,
                     'vehicle_open': self.on_vehicle_open,
                     'vehicle_import': self.on_vehicle_import,
                     'vehicle_input_changed': self.on_vehicle_input_changed,
                     'log_open': self.on_log_open,
                     'log_replay': self.on_log_replay,
+                    'steer_ratio': self.on_steer_ratio,
                     'vehicle_body': self.view.set_body_visible,
-                    'handling': self.on_handling,
-                    'vehicle_reference': self.on_vehicle_reference,
-                    'longitudinal': self.on_longitudinal,
+                    'task_changed': self.on_task_changed,
                     'frame': self.on_frame, 'animate': self.on_animate,
-                    'vehicle_setup_changed': self.on_vehicle_setup_changed,
+                    'rate': self.on_rate, 'seek': self.on_seek,
+                    'interval': self.on_interval,
                     'vehicle_cancel': self.cancel_vehicle_job}
         self.tree = _panel.ModelTree()
         self.tree.selected = self.on_selected
@@ -181,7 +224,8 @@ class SuspensionApp(base.PilotFeature):
         self.properties = _panel.PropertyPanel()
         self.properties.edited = self.on_property_edited
         self.analysis = _window.AnalysisPanel(handlers)
-        for panel in (self.tree, self.properties):
+        track = self.analysis.vehicle.track_plot
+        for panel in (self.tree, self.properties, track):
             panel.setStyleSheet(self.analysis.styleSheet())
         main = self._mgr.mainWindow
         for title, widget, area in (
@@ -189,12 +233,29 @@ class SuspensionApp(base.PilotFeature):
                 ("Vehicle properties", self.properties,
                  Qt.RightDockWidgetArea),
                 ("Vehicle analysis", self.analysis,
-                 Qt.BottomDockWidgetArea)):
+                 Qt.BottomDockWidgetArea),
+                ("Track map", track, Qt.RightDockWidgetArea)):
             dock = QDockWidget(title)
             dock.setWidget(widget)
             main.addDockWidget(area, dock)
             self.docks.append(dock)
+        self._corner = main.corner(Qt.BottomRightCorner)
+        track.attach(*_view.detach_widget(self._mgr, track.layout(), 1))
+        # Space plays in the analyses and in the 3D view; the arrow keys
+        # step a frame in the analyses (they orbit in the 3D view).
+        keys = [(self.analysis, Qt.Key_Space, self.toggle_play),
+                (self.view.subwin, Qt.Key_Space, self.toggle_play),
+                (self.analysis, Qt.Key_Left, lambda: self.step_frame(-1)),
+                (self.analysis, Qt.Key_Right, lambda: self.step_frame(1))]
+        for parent, key, func in keys:
+            if parent is None:
+                continue
+            shortcut = QShortcut(QKeySequence(key), parent)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(func)
+            self._shortcuts.append(shortcut)
         self.analysis.reset_layout.clicked.connect(self.reset_workspace)
+        self._sync_docks()
         self.analysis.vehicle.show_vehicles(self.session.vehicles())
         self.on_vehicle_picked(self.analysis.vehicle.vehicle.currentData())
 
@@ -208,15 +269,24 @@ class SuspensionApp(base.PilotFeature):
                 if dock not in self._hidden_docks:
                     self._hidden_docks.append(dock)
                 dock.hide()
-        for dock, area in zip(self.docks, (Qt.LeftDockWidgetArea,
-                                           Qt.RightDockWidgetArea,
-                                           Qt.BottomDockWidgetArea)):
+        tree, properties, analysis, track = self.docks
+        for dock, area in ((tree, Qt.LeftDockWidgetArea),
+                           (track, Qt.RightDockWidgetArea),
+                           (properties, Qt.RightDockWidgetArea),
+                           (analysis, Qt.BottomDockWidgetArea)):
             dock.setFloating(False)
             main.addDockWidget(area, dock)
-            dock.show()
-        main.resizeDocks(self.docks[:2], [250, 280], Qt.Horizontal)
-        main.resizeDocks([self.docks[2]],
-                         [max(340, int(main.height() * 0.60))], Qt.Vertical)
+        analysis.show()
+        self._sync_docks()
+        # The analyses take their share of the height, and at least the
+        # room of two plots of a replay over their least height, while
+        # the 3D view keeps its own least height.
+        height = max(int(main.height() * self.ANALYSIS_SHARE),
+                     analysis.minimumSizeHint().height()
+                     + self.ANALYSIS_ROOM)
+        main.resizeDocks(
+            [analysis], [min(height, main.height() - self.VIEW_HEIGHT_MIN)],
+            Qt.Vertical)
 
     def close(self):
         self.view.close()
@@ -224,10 +294,21 @@ class SuspensionApp(base.PilotFeature):
     def _on_closed(self):
         self.anim_timer.stop()
         self.cancel_vehicle_job()
+        if self.analysis is not None and self._inputs_of is not None:
+            self._left[self._inputs_of] = (
+                self.analysis.vehicle.input_state(), self._inputs)
+        self._inputs_of = None
         for dock in self.docks:
             self._mgr.mainWindow.removeDockWidget(dock)
             dock.deleteLater()
         self.docks = []
+        self._shortcuts = []
+        if self._corner is not None:
+            self._mgr.mainWindow.setCorner(Qt.BottomRightCorner,
+                                           self._corner)
+            self._corner = None
+        self.frames = []
+        self.active = False
         for dock in self._hidden_docks:
             dock.show()
         self._hidden_docks = []
@@ -250,6 +331,9 @@ class SuspensionApp(base.PilotFeature):
         self.tree.dirty_label.setText(
             f"changes not in the files: {', '.join(dirty)}" if dirty
             else "")
+        if stem is not None:
+            self.analysis.vehicle.show_steer_ratio(
+                sess.vehicle_data(stem).get('steer_ratio'))
         self._show_picked()
 
     def on_selected(self, group, name, props):
@@ -288,18 +372,33 @@ class SuspensionApp(base.PilotFeature):
         return ('overwrite' if clicked is over
                 else 'temporary' if clicked is temp else 'cancel')
 
+    def _file_value(self, path):
+        """The value at ``path`` of the data of the picked vehicle as
+        JSON text, or None when the data hold none there."""
+        sess = self.session
+        stem = sess.vehicle_stem
+        node = sess.vehicle_data(stem) if 'vehicle' == path[0] \
+            else sess.axle_data(stem, path[0])
+        for key in path[1:]:
+            if not isinstance(node, dict) or key not in node:
+                return None
+            node = node[key]
+        return json.dumps(node)
+
     def on_property_edited(self, path, text):
         """A file value of the picked vehicle changed in the properties:
-        every result of the vehicle before the change goes."""
+        every result of the vehicle stays in sight, marked as the result
+        of the value before."""
         sess = self.session
         panel = self.properties
         stem = sess.vehicle_stem
         before = sess.edit_state()
+        old = self._file_value(path)
         try:
             sess.edit(path, text)
         except Exception as exc:
             panel.edit_status.setText(f"not changed: {exc}")
-            self._show_picked()
+            self.refresh()
             return
         choice = self.ask_save(sess.part_file(stem, path[0]))
         if 'cancel' == choice:
@@ -313,8 +412,29 @@ class SuspensionApp(base.PilotFeature):
         else:
             panel.edit_status.setText(
                 "kept in this session; Save changes writes it")
-        self._drop_results(self.VEHICLE_CHANGED, keep_reference=True)
+        # A run that reads the data before the change tells nothing of the
+        # vehicle now.
+        self.cancel_vehicle_job(self.VEHICLE_CHANGED)
+        new = self._file_value(path)
+        where = "/".join(str(key) for key in path).replace(
+            _session.ALIGNMENT, "alignment")
+        self.results.change(
+            stem, f"file/{where}", where,
+            "the value before" if old is None else old,
+            str(text) if new is None else new)
+        self._vehicle_design = None
+        self._show_vehicle_inputs()
+        self.on_vehicle_input_changed()
+        self._show_current()
         self.refresh()
+
+    def on_steer_ratio(self, ratio):
+        """The steering ratio of the vehicle was entered at the replay: it
+        is a value of the vehicle file, changed as in the model tree."""
+        if ratio > 0.0:
+            self.on_property_edited(('vehicle', 'steer_ratio'), repr(ratio))
+        else:
+            self.refresh()
 
     def on_save(self):
         sess = self.session
@@ -326,22 +446,13 @@ class SuspensionApp(base.PilotFeature):
             else "nothing to save")
         self.refresh()
 
-    def _drop_results(self, note="", keep_reference=False):
-        """Drop every result of the picked vehicle and what was built from
-        its data (the setup fields, the design pose, the body shell): the
-        vehicle data changed.  ``note`` tells the user why; the reference
-        handling curve is a chosen state to compare with, and stays with
-        ``keep_reference``."""
-        self.cancel_vehicle_job(note)
+    def _show_vehicle_inputs(self):
+        """Lay out the setup fields and the run inputs the data of the
+        picked vehicle give."""
         tab = self.analysis.vehicle
         stem = self.session.vehicle_stem
-        tab.clear_results(note, keep_reference=keep_reference)
-        self._understeer = {}
-        self.set_animation([])
         tab.show_vehicle_setup(self.session.vehicle_setup(stem))
         tab.apply_defaults(self.session.vehicle_defaults(stem))
-        self._vehicle_design = None
-        self.show_vehicle_design()
 
     def _busy(self, label, text, func):
         """Run ``func`` with a wait cursor and ``text`` in ``label``; the
@@ -357,15 +468,38 @@ class SuspensionApp(base.PilotFeature):
     # The vehicle.
 
     def on_vehicle_picked(self, stem):
+        """Show another vehicle: its data, the run inputs it had when it
+        was left, and the results it has."""
         if stem is None:
             return
+        tab = self.analysis.vehicle
+        if self._inputs_of is not None:
+            self._left[self._inputs_of] = (tab.input_state(), self._inputs)
+        # A run of the vehicle left tells nothing of this one.
+        self.cancel_vehicle_job()
         self.session.set_vehicle(stem)
         self._picked = self.selected = None
         # Another vehicle: the camera frames it.
         self._shown = ()
-        # Nothing of the last vehicle stays: its results, its reference,
-        # and its 3D frames.
-        self._drop_results()
+        self._vehicle_design = None
+        tab.clear_results()
+        self._show_vehicle_inputs()
+        state, before = self._left.get(stem, (None, None))
+        if state is not None:
+            tab.set_input_state(state)
+        self._inputs = tab.inputs()
+        self._inputs_of = stem
+        if self.results.get(stem) is None:
+            self.active = False
+            self.set_animation([])
+            self.show_vehicle_design()
+            tab.status.setText("")
+            self._show_stale()
+        else:
+            if before is not None:
+                # What changed while the vehicle was away: the log.
+                self.results.compare(stem, before, self._inputs)
+            self.show_result()
         self.refresh()
 
     def on_vehicle_open(self):
@@ -436,17 +570,23 @@ class SuspensionApp(base.PilotFeature):
             self.set_log(path)
 
     def set_log(self, path):
-        """Take ``path`` as the log of the replay: the replay results of
-        another log go, and the GPS path of the log is read (a replay
-        started before the path is there shows it with its result)."""
+        """Take ``path`` as the log of the replay and read its GPS path (a
+        replay started before the path is there shows it with its
+        result).  The replay of another log stays in sight, marked."""
         tab = self.analysis.vehicle
+        if path == tab.log_path:
+            return
         tab.set_log(path)
         self.on_vehicle_input_changed()
+        # The place on the map of the last log goes with it.
+        self._show_frame()
         if not path:
             return
+        stem = self.session.vehicle_stem
 
         def done(outs):
             tab.show_track(outs[0])
+            tab.mark_replay(self.results.get(stem))
             tab.status.setText(
                 f"{os.path.basename(path)}: "
                 + (f"{outs[0]['time'][-1]:.0f} s of driving" if outs[0]
@@ -461,19 +601,18 @@ class SuspensionApp(base.PilotFeature):
                       rigid_tire=False):
         if not path:
             return
+        tab = self.analysis.vehicle
+        inputs = tab.inputs()
 
         def done(outs):
             out = outs[0]
-            tab = self.analysis.vehicle
-            if out['completed']:
-                self.set_animation(self._vehicle_frames(
-                    [(f"log replay t = {t:.2f} s", p)
-                     for t, p in zip(out['pose_times'], out['poses'])],
-                    out['models']), index=0)
-                tab.show_replay(out)
-                tab.sync_replay_cursor(0)
-            else:
+            if not out['completed']:
                 tab.status.setText(f"failed: {out['message']}")
+                return
+            self.results.put(stem, out)
+            # The inputs that changed while it ran.
+            self.results.compare(stem, inputs, tab.inputs())
+            self.show_result()
 
         self._vehicle_run(
             f"replaying {os.path.basename(path)} ({length:.0f} s of the "
@@ -485,112 +624,90 @@ class SuspensionApp(base.PilotFeature):
                'rigid_tire': rigid_tire})], done)
 
     def on_vehicle_input_changed(self):
-        """A run input (speed, rack, brake bias, drive, the log) changed:
-        the vehicle results shown are of the old inputs."""
-        self.cancel_vehicle_job()
-        self.analysis.vehicle.clear_results(
-            "an input changed: run the analysis again")
-        self.set_animation([])
-        self.show_vehicle_design()
+        """A run input (a setup field, the brake bias, the drive, the
+        log and its part) changed: the result stays in sight, marked with
+        the change; the value it was computed with takes the mark away
+        again."""
+        now = self.analysis.vehicle.inputs()
+        self.results.compare(self.session.vehicle_stem, self._inputs, now)
+        self._inputs = now
+        self._show_stale()
 
-    def on_vehicle_setup_changed(self):
-        """A vehicle setup field changed: the shown results are of the old
-        setup, so they go (the reference stays: it is a chosen setup)."""
-        self.cancel_vehicle_job()
-        self.analysis.vehicle.clear_results(
-            "the setup changed: run the analysis again")
-        self.set_animation([])
-        self.show_vehicle_design()
+    def _show_stale(self):
+        stem = self.session.vehicle_stem
+        self.analysis.vehicle.show_stale(
+            self.results.describe(stem) if self.results.stale(stem) else "")
 
-    def on_handling(self, stem, setups):
-        def done(outs):
-            out = outs[0]
-            tab = self.analysis.vehicle
-            if out['completed']:
-                out['readouts'] = outs[1]
-                ro = out['readouts']
-                tab.show_handling(out, ro if ro['completed'] else None)
-                st = out['steady']
-                self.set_animation(self._vehicle_frames(
-                    [(f"steady turn {a:.2f} g", p)
-                     for a, p in zip(st['a_y'], st['poses'])],
-                    st['models']))
-            else:
-                tab.status.setText(f"failed: {out['message']}")
+    # The result in sight.
 
-        self._vehicle_run("solving the handling diagram...",
-                          [('run_handling', (stem, setups), {}),
-                           ('vehicle_readouts', (stem, setups), {})], done)
-
-    def on_longitudinal(self, stem, brake_bias, drive_split, setups=None):
-        def done(outs):
-            out = outs[0]
-            tab = self.analysis.vehicle
-            if out['completed']:
-                tab.show_longitudinal(out)
-                brake = out['brake']['state']
-                drive = out['traction']['state']
-                items = [(f"braking {-a:.2f} g", p)
-                         for a, p in zip(brake['a_x'], brake['poses'])]
-                items += [(f"accelerating {a:.2f} g", p)
-                          for a, p in zip(drive['a_x'], drive['poses'])]
-                self.set_animation(self._vehicle_frames(
-                    items, brake['models']), index=0)
-            else:
-                tab.status.setText(f"failed: {out['message']}")
-
-        self._vehicle_run("solving the braking and the traction states...",
-                          [('run_longitudinal',
-                            (stem, brake_bias, drive_split, setups), {})],
-                          done)
-
-    def on_vehicle_reference(self):
+    def show_result(self):
+        """Put the kept result of the picked vehicle in sight: its task
+        page, its plots and summary, and its 3D frames on the timeline."""
+        stem = self.session.vehicle_stem
+        out = self.results.get(stem)
+        if out is None:
+            return
         tab = self.analysis.vehicle
-        if tab.last_handling is not None:
-            tab.reference_handling = tab.last_handling
-            tab.show_handling(tab.last_handling)
+        tab.show_replay(out)
+        if tab.tasks.currentIndex() != _window.REPLAY_PAGE:
+            tab.tasks.blockSignals(True)
+            tab.tasks.setCurrentIndex(_window.REPLAY_PAGE)
+            tab.tasks.blockSignals(False)
+            self._sync_docks()
+        tab.replay.setEnabled(True)
+        kept = self._animations.get(stem)
+        if kept is None or kept[0] is not out:
+            items = [(f"log replay t = {t:.2f} s", p)
+                     for t, p in zip(out['pose_times'], out['poses'])]
+            kept = (out, self._vehicle_frames(items, out['models']),
+                    out['pose_times'], 0)
+            self._animations[stem] = kept
+        self.active = True
+        self.set_animation(*kept[1:])
+        self._show_stale()
 
-    def on_vehicle(self, stem, setups=None):
-        def done(outs):
-            out = outs[0]
-            tab = self.analysis.vehicle
-            if out['completed']:
-                key = (stem, repr(sorted((setups or {}).items())))
-                self._understeer[key] = out['understeer']
-                tab.show_steady(out)
-                st = out['steady']
-                self.set_animation(self._vehicle_frames(
-                    [(f"steady turn {a:.2f} g", p)
-                     for a, p in zip(st['a_y'], st['poses'])],
-                    st['models']))
+    def _sync_docks(self):
+        main = self._mgr.mainWindow
+        tree, properties, _, track = self.docks
+        page = self.analysis.vehicle.tasks.currentIndex()
+        replay = page == _window.REPLAY_PAGE
+        main.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea
+                       if replay else Qt.RightDockWidgetArea)
+        tree.setVisible(not replay)
+        properties.setVisible(not replay)
+        track.setVisible(replay)
+        sizes = ([self.MAP_WIDTH] if replay else
+                 [self.TREE_WIDTH, self.SIDE_WIDTH])
+        main.resizeDocks(
+            [track] if replay else [tree, properties],
+            [int(min(max(share * main.width(), least), most))
+             for share, least, most in sizes], Qt.Horizontal)
+
+    def on_task_changed(self, page):
+        """Another task page: the 3D view and the timeline show the result
+        of the replay page, or the design pose when it has none.  The
+        setup page has no result: it shows the design pose and the timeline
+        is disabled and paused; the replay page with its result in sight
+        shows the frame of the timeline again."""
+        tab = self.analysis.vehicle
+        self._sync_docks()
+        replay = page == _window.REPLAY_PAGE
+        tab.replay.setEnabled(replay)
+        if not replay:
+            self.anim_timer.stop()
+            tab.replay.stop()
+            self.show_vehicle_design()
+            return
+        if self.results.get(self.session.vehicle_stem) is not None:
+            if self.active and self.frames:
+                self._show_frame(force=True)
             else:
-                tab.status.setText(f"failed: {out['message']}")
-
-        self._vehicle_run("solving the steady turns...",
-                          [('run_vehicle', (stem,), {'setups': setups})],
-                          done)
-
-    def on_step_steer(self, stem, speed_kmh, rack_mm, setups=None):
-        key = (stem, repr(sorted((setups or {}).items())))
-
-        def done(outs):
-            out = outs[0]
-            tab = self.analysis.vehicle
-            if out['completed']:
-                self._understeer[key] = out['understeer']
-                tab.show_step(out)
-                self.set_animation(self._vehicle_frames(
-                    [(f"step steer t = {t:.2f} s", p)
-                     for t, p in zip(out['pose_times'], out['poses'])],
-                    out['models']), index=0)
-            else:
-                tab.status.setText(f"failed: {out['message']}")
-
-        self._vehicle_run("marching the step steer (4 s of driving)...",
-                          [('run_step_steer',
-                            (stem, speed_kmh, rack_mm,
-                             self._understeer.get(key)),
-                            {'setups': setups})], done)
+                self.show_result()
+            return
+        self.active = False
+        self.set_animation([])
+        self.show_vehicle_design()
+        tab.status.setText("No result of this page yet: run its analysis.")
 
     # Background runs of the vehicle analyses.
 
@@ -674,49 +791,117 @@ class SuspensionApp(base.PilotFeature):
 
     # The 3D frames of the analyses.
 
-    def set_animation(self, frames, index=None):
-        """Keep the 3D frames of a result and show one (the last by
-        default)."""
+    def set_animation(self, frames, times=None, index=None):
+        """Take the 3D frames of a result and show one (the last by
+        default).
+
+        :param times: the time (s) of each frame, or None for frames
+            without a time
+        """
         tab = self.analysis.vehicle
-        tab.clear_timeline()
         self.anim_timer.stop()
+        tab.replay.stop()
         self.frames = frames
-        bar = tab.replay
-        bar.play.blockSignals(True)
-        bar.play.setChecked(False)
-        bar.play.blockSignals(False)
+        self.timeline.set_times(
+            _timeline.Timeline.untimed(len(frames)) if times is None
+            else times)
         index = len(frames) - 1 if index is None else index
-        bar.set_count(len(frames), max(index, 0))
+        tab.replay.set_count(len(frames), max(index, 0))
+        tab.show_interval(None)
         if frames:
-            self.on_frame(max(index, 0))
+            self.timeline.seek_index(max(index, 0))
+            self._show_frame(force=True)
         else:
-            bar.label.setText("")
+            self._drawn = None
+            tab.replay.label.setText("")
+            tab.show_replay_time(None, False)
+
+    def _show_frame(self, force=False):
+        """Show the frame of the time of the timeline: the 3D pose, the
+        slider, the label, and the cursors of the replay."""
+        if not self.frames:
+            return
+        index = self.timeline.index
+        label, geometries, pose, overlays = self.frames[index]
+        if force or index != self._drawn:
+            self._show(geometries, pose, overlays)
+            self._drawn = index
+        tab = self.analysis.vehicle
+        tab.replay.set_index(index)
+        tab.replay.label.setText(f"{label} ({index + 1} of "
+                                 f"{len(self.frames)})")
+        if self.active:
+            tab.show_replay_time(float(self.timeline.times[index]))
+        else:
+            tab.show_replay_time(None, False)
 
     def on_frame(self, index):
         if not self.frames:
             return
-        index = max(0, min(int(index), len(self.frames) - 1))
-        label, geometries, pose, overlays = self.frames[index]
-        self._show(geometries, pose, overlays)
+        self.timeline.seek_index(index)
+        self._show_frame()
+
+    def on_seek(self, time):
+        """A plot of the replay asks for ``time`` (s of the replay)."""
+        if not self.active or not self.frames:
+            return
+        self.timeline.seek(time)
+        self._show_frame()
+
+    def on_interval(self, interval):
+        """Play the part ``(start, end)`` (s) of the result only; None
+        plays all of it again."""
+        if not self.frames:
+            return
+        if interval is None:
+            self.timeline.clear_interval()
+        else:
+            self.timeline.set_interval(*interval)
         tab = self.analysis.vehicle
-        tab.replay.label.setText(f"{label} ({index + 1} of "
-                                 f"{len(self.frames)})")
-        tab.sync_replay_cursor(index)
+        tab.replay.set_range(self.timeline.first, self.timeline.last,
+                             self.timeline.index)
+        tab.show_interval(None if self.timeline.whole()
+                          or not self.active
+                          else self.timeline.interval())
+        tab.replay.full.setEnabled(not self.timeline.whole())
+        self._show_frame()
+
+    def on_rate(self, rate):
+        self.timeline.rate = float(rate)
 
     def on_animate(self, on):
-        if on and self.frames:
+        if on and len(self.frames) > 1:
+            self._last_tick = time.monotonic()
             self.anim_timer.start(self.ANIM_MS)
         else:
             self.anim_timer.stop()
 
-    def _anim_tick(self):
+    def toggle_play(self):
+        play = self.analysis.vehicle.replay.play
+        if play.isEnabled():
+            play.toggle()
+
+    def step_frame(self, step):
+        """Show the frame ``step`` frames on (back for a negative one)."""
+        if self.frames and self.analysis.vehicle.replay.isEnabled():
+            self.timeline.seek_index(self.timeline.index + step)
+            self._show_frame()
+
+    def _anim_tick(self, elapsed=None):
+        """Let the playback clock run on.
+
+        :param elapsed: the seconds since the last tick; None reads the
+            wall clock
+        """
         if len(self.frames) < 2:
             self.anim_timer.stop()
             return
-        # Loop: the slider drives the frame.
-        slider = self.analysis.vehicle.replay.slider
-        lo, hi = slider.minimum(), slider.maximum()
-        slider.setValue(lo if slider.value() >= hi else slider.value() + 1)
+        now = time.monotonic()
+        if elapsed is None:
+            elapsed = now - self._last_tick
+        self._last_tick = now
+        self.timeline.advance(elapsed)
+        self._show_frame()
 
     def _vehicle_frames(self, items, models):
         """Frames of vehicle poses: ``items`` of (label, vehicle pose).
@@ -759,8 +944,8 @@ class SuspensionApp(base.PilotFeature):
 
     def show_vehicle_design(self):
         """Show the picked vehicle at its design pose in the 3D view: the
-        model in sight before any run and after the results are cleared.
-        It is no result: the frames stay empty."""
+        model in sight while no result is.  It is no result: the frames
+        stay empty."""
         stem = self.session.vehicle_stem
         if stem is None or self.analysis is None:
             return
@@ -779,10 +964,10 @@ class SuspensionApp(base.PilotFeature):
         self._show(geometries, pose, overlays)
 
     def _show_current(self):
-        """Draw the 3D view again: the frame of the slider, else the
+        """Draw the 3D view again: the frame of the timeline, else the
         design pose."""
         if self.frames:
-            self.on_frame(self.analysis.vehicle.replay.slider.value())
+            self._show_frame(force=True)
         else:
             self.show_vehicle_design()
 

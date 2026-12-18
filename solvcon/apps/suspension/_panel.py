@@ -236,6 +236,14 @@ class WarningList(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrap(True)
+        self._show_info = False
+
+    def show_info(self, visible):
+        """Include informational messages with warnings and errors."""
+        self._show_info = visible
+        for index in range(self.count()):
+            item = self.item(index)
+            item.setHidden(not visible and item.data(Qt.UserRole) == 'info')
 
     def show_entries(self, entries):
         self.clear()
@@ -244,11 +252,13 @@ class WarningList(QListWidget):
             joint = entry.get('joint')
             where = f" [{joint}]" if joint else ""
             item = QListWidgetItem(f"{mark}{where}: {entry['message']}")
-            if 'error' == entry['level']:
-                item.setForeground(Qt.red)
-            elif 'warning' == entry['level']:
-                item.setForeground(Qt.darkYellow)
+            item.setData(Qt.UserRole, entry['level'])
+            if entry['level'] == 'error':
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
             self.addItem(item)
+        self.show_info(self._show_info)
         problems = sum(entry['level'] in ('warning', 'error')
                        for entry in entries)
         self.entries_changed.emit(len(entries), problems)

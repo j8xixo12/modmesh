@@ -30,8 +30,7 @@ class Engine(object):
     :ivar mbs: The :mod:`solvcon.multibody` module.
     """
 
-    MODULES = ('car', 'longitudinal', 'model', 'racechrono', 'replay',
-               'tuning')
+    MODULES = ('car', 'model', 'racechrono', 'replay', 'tuning')
 
     def __init__(self, mbs, modules):
         self.mbs = mbs

@@ -13,7 +13,7 @@ the same way::
     sess = SuspensionSession(_engine.load())
     sess.set_vehicle('road_car')
     sess.edit(('front', 'spring', 'k'), '30')    # N/mm, kept in the session
-    sess.run_handling('road_car')
+    sess.run_log_replay('road_car', 'drive.csv')
 
 A vehicle file names a corner file for each axle, or holds the corner
 inline.  The session edits the vehicle data and the two corners alike
@@ -55,6 +55,10 @@ STEER_GAIN_RACK = 0.01
 #: app: the best accuracy a phone GPS reports for a fix is 2 m, and ten
 #: laps of a 4 km circuit are then 20000 points.
 TRACK_SPACING = 2.0
+#: The distance driven (m) the height of the map path is averaged over: a
+#: GPS altitude is noisy from fix to fix, and the grade of a circuit
+#: changes over a far longer distance.
+HEIGHT_WINDOW = 40.0
 #: The key of the camber and toe rows in an edit path: they are not values
 #: of the corner file but the direction of its ``wheel.spin_axis``.
 ALIGNMENT = '__alignment__'
@@ -85,6 +89,54 @@ def set_alignment(corner, key, value):
     corner['wheel']['spin_axis'] = [math.sin(toe) * math.cos(camber),
                                     math.cos(toe) * math.cos(camber),
                                     -math.sin(camber)]
+
+
+def smooth_height(along, height, window=None):
+    """The height of a path averaged over ``window`` (m) of the distance
+    driven, centered on each point (less at the two ends).
+
+    :param along: the distance driven to each point (m, not decreasing)
+    :param height: the height at each point (m)
+    :param window: the length averaged over (m), :data:`HEIGHT_WINDOW` by
+        default
+    """
+    window = HEIGHT_WINDOW if window is None else float(window)
+    along = np.asarray(along, dtype='float64')
+    height = np.asarray(height, dtype='float64')
+    total = np.concatenate([[0.0], np.cumsum(height)])
+    lo = np.searchsorted(along, along - 0.5 * window, side='left')
+    hi = np.searchsorted(along, along + 0.5 * window, side='right')
+    return (total[hi] - total[lo]) / (hi - lo)
+
+
+def _replay_window(motion, start, length, steer, max_gap):
+    """Limit the window to the common support of the solver inputs."""
+    time = motion['time']
+    required = ['ax', 'ay']
+    if 'speed' in motion:
+        required.append('speed')
+    if steer:
+        required.append('steering_wheel')
+    valid = np.logical_and.reduce([np.isfinite(motion[key])
+                                   for key in required])
+    samples = np.flatnonzero(valid)
+    if not len(samples):
+        raise ValueError("no common valid range for " + ', '.join(required))
+    lo, hi = time[samples[0]], time[samples[-1]]
+    end = start + length
+    inside = (time >= max(start, lo)) & (time <= min(end, hi))
+    span = f"valid range {lo:.3f} to {hi:.3f} s"
+    if not valid[inside].all() or np.any(np.diff(time[inside]) > max_gap):
+        raise ValueError(f"gap in replay inputs within {lo:.3f} to "
+                         f"{hi:.3f} s ({', '.join(required)})")
+    if inside.sum() < 2:
+        raise ValueError(f"no samples or too few from {start:g} to "
+                         f"{end:g} s; {span}")
+    window = time[inside]
+    if start < lo or end > hi:
+        motion['notes'].append(f"window clipped to {window[0]:.3f} to "
+                               f"{window[-1]:.3f} s; {span}")
+    return inside, window - window[0], float(window[0])
 
 
 def _curve_text(model):
@@ -723,155 +775,29 @@ class SuspensionSession(object):
         out.update({'completed': True, 'message': ''})
         return out
 
-    def run_handling(self, stem, setups=None):
-        """The handling diagram of a vehicle with a setup.
-
-        :return: dict with ``completed``, ``message``, and the result of
-            :func:`suspension.car.handling_diagram`
-        """
-        car = self.engine.car
-        self.warnings = []
-        try:
-            vm = self._vehicle(stem, setups)
-            out = car.handling_diagram(self.engine.mbs, vm)
-        except Exception as exc:
-            self.warnings.append(self._entry(
-                'error', 'vehicle', None, f"handling diagram failed: {exc}"))
-            return {'completed': False, 'message': str(exc)}
-        out.update({'completed': True, 'message': '', 'name': vm.name})
-        return out
-
     #: Drive layouts of the Vehicle tab: (label, front share).
     DRIVES = (('rear drive', 0.0), ('front drive', 1.0),
               ('all-wheel drive 40 / 60', 0.4))
-
-    def run_longitudinal(self, stem, brake_bias, drive_split, setups=None):
-        """Braking and traction of a vehicle with a setup: the brake limit
-        of the bias and the traction limit of the drive, the pitch and the
-        corner travel per g, and the anti fractions (engine and the RCVD
-        formula).
-
-        :param brake_bias: front share of the braking force (0 to 1)
-        :param drive_split: front share of the drive force (0 to 1)
-        :return: dict with ``completed``, ``message``, ``brake``,
-            ``traction``, ``braking`` and ``driving`` (dicts of ``pitch``
-            deg/g, ``travel`` front and rear mm/g, ``anti`` front and rear
-            fractions), and ``formula`` (RCVD anti fractions)
-        """
-        lo = self.engine.longitudinal
-        mbs = self.engine.mbs
-        self.warnings = []
-        try:
-            vm = self._vehicle(stem, setups)
-            brake = lo.brake_balance(mbs, vm, float(brake_bias))
-            traction = lo.traction_limit(mbs, vm, float(drive_split))
-            geo = lo.anti_geometry(mbs, vm)
-            out = {}
-            for key, a, kw in (('braking', -0.1,
-                                {'brake_bias': float(brake_bias)}),
-                               ('driving', 0.1,
-                                {'drive_split': float(drive_split)})):
-                st = lo.steady_state(mbs, vm, [0.0, a], **kw)
-                _, anti = lo.predicted_travel(mbs, vm, st)
-                out[key] = {
-                    'pitch': math.degrees(st['pitch'][1]) / abs(a),
-                    'travel': [st['travel'][1][0] / abs(a) * MM,
-                               st['travel'][1][2] / abs(a) * MM],
-                    'anti': [anti[1][0], anti[1][2]]}
-        except Exception as exc:
-            self.warnings.append(self._entry(
-                'error', 'vehicle', None,
-                f"braking and traction failed: {exc}"))
-            return {'completed': False, 'message': str(exc)}
-        bias, split = float(brake_bias), float(drive_split)
-        out.update({
-            'completed': True, 'message': '', 'brake': brake,
-            'traction': traction, 'brake_bias': bias, 'drive_split': split,
-            'formula': {
-                'anti_dive': bias * geo['front']['anti_brake'],
-                'anti_lift': (1.0 - bias) * geo['rear']['anti_brake'],
-                'anti_squat': (1.0 - split) * geo['rear']['anti_drive'],
-                'anti_lift_drive': split * geo['front']['anti_drive']}})
-        return out
-
-    def run_vehicle(self, stem, accelerations_g=(0.0, 0.1, 0.2, 0.3, 0.4),
-                    setups=None):
-        """Steady-state cornering of a bundled vehicle, with the closed form
-        and the understeer gradient.
-
-        :return: dict with ``completed``, ``message``, ``steady``
-            (:func:`suspension.car.steady_state`), ``closed``
-            (:func:`suspension.car.closed_form`), ``understeer`` (rad/g),
-            and ``name``
-        """
-        car = self.engine.car
-        mbs = self.engine.mbs
-        self.warnings = []
-        try:
-            vm = self._vehicle(stem, setups)
-            steady = car.steady_state(mbs, vm, accelerations_g)
-            closed = car.closed_form(mbs, vm)
-            kus = car.understeer_gradient(vm, steady['roll_steer'])
-        except Exception as exc:
-            self.warnings.append(self._entry(
-                'error', 'vehicle', None, f"vehicle analysis failed: {exc}"))
-            return {'completed': False, 'message': str(exc)}
-        return {'completed': True, 'message': '', 'steady': steady,
-                'closed': closed, 'understeer': kus, 'name': vm.name,
-                'wheelbase': vm.wheelbase}
-
-    def run_step_steer(self, stem, speed_kmh, rack_mm, understeer=None,
-                       duration=4.0, setups=None):
-        """A step steer of a bundled vehicle, with the steady yaw rate of
-        the linear bicycle model (understeer gradient from the steady-state
-        rig).
-
-        :return: dict with ``completed``, ``message``, the run of
-            :func:`suspension.car.step_steer`, ``delta`` (rad, the front
-            wheel angle of the rack at rest), and ``bicycle_yaw_rate``
-            (rad/s)
-        """
-        car = self.engine.car
-        mbs = self.engine.mbs
-        self.warnings = []
-        try:
-            vm = self._vehicle(stem, setups)
-            if understeer is None:
-                steady = car.steady_state(mbs, vm, (0.0, 0.05, 0.1))
-                understeer = car.understeer_gradient(vm,
-                                                     steady['roll_steer'])
-            rack = float(rack_mm) / MM
-            run = car.step_steer(mbs, vm, float(speed_kmh) / 3.6, rack,
-                                 duration=duration)
-            delta = car.kinematic_steer(mbs, vm, rack)
-        except Exception as exc:
-            self.warnings.append(self._entry(
-                'error', 'vehicle', None, f"step steer failed: {exc}"))
-            return {'completed': False, 'message': str(exc)}
-        for check in run['checks']:
-            self.warnings.append(self._entry(
-                'error' if 'invalid' == check['level'] else 'warning',
-                'vehicle', None, f"step steer: {check['message']}"))
-        v = float(run['steady']['speed'])
-        run.update({'completed': True, 'message': '', 'delta': delta,
-                    'understeer': understeer,
-                    'bicycle_yaw_rate': v * delta / (
-                        vm.wheelbase + understeer * v * v / 9.81)})
-        return run
 
     def _track(self, log):
         """The GPS path of a read log for the map (see :meth:`log_track`),
         or None for a log without a GPS position."""
         try:
             track = self.engine.racechrono.gps_track(log)
-        except ValueError:
+        except self.engine.racechrono.MissingPosition:
             return None
         along = np.concatenate([[0.0], np.cumsum(np.hypot(
             np.diff(track['x']), np.diff(track['y'])))])
         step = np.floor(along / TRACK_SPACING)
         keep = np.concatenate([[True], np.diff(step) > 0.0])
         keep[-1] = True
-        return {key: track[key][keep] for key in ('time', 'x', 'y')}
+        out = {key: track[key][keep] for key in ('time', 'x', 'y')}
+        out['laps'] = track.get('laps', [])
+        out['z'] = None
+        if track['z'] is not None:
+            height = smooth_height(along[keep], track['z'][keep])
+            out['z'] = height - height.min()
+        return out
 
     def log_track(self, path):
         """The GPS path of a RaceChrono log on a flat map
@@ -879,8 +805,12 @@ class SuspensionSession(object):
         :data:`TRACK_SPACING`.
 
         :return: dict with ``completed``, ``message``, ``path``, ``time``
-            (s from the first sample of the log), ``x`` (east, m), and
-            ``y`` (north, m)
+            (s from the first timestamp of the log), ``x`` (east, m),
+            ``y`` (north, m), ``z`` (m above the lowest point,
+            smoothed over :data:`HEIGHT_WINDOW`; None for a log without
+            an altitude), and ``laps`` (a list of ``(number, start, end)``
+            spans in seconds from the first timestamp of the log, or an
+            empty list if no laps are available)
         """
         self.warnings = []
         try:
@@ -908,8 +838,13 @@ class SuspensionSession(object):
         :param length: the length of the window (s)
         :param rigid_tire: leave the tire deflection out (the suspension
             alone carries the body motion)
-        :return: dict with ``completed``, ``message``, the run, ``log_time``
+        :return: dict with ``completed`` (also true for a plottable partial
+            run with a ``stop_reason``), ``message``, the run, ``start``
+            (first replayed sample in seconds from log start), ``log_time``
             (s from the window start), ``measured`` (``{name: rad/s}``),
+            ``logged`` (``{name: samples}`` of the ``speed``, m/s, the
+            ``yaw_rate``, rad/s, and the ``steering_wheel``, rad, the log
+            has, at ``log_time``),
             ``comparison`` (``{name: dict}`` of
             :func:`suspension.replay.compare`), ``notes``, ``speed``,
             ``steered`` (the front wheels follow the steering wheel angle
@@ -917,7 +852,9 @@ class SuspensionSession(object):
             ``unsteered`` (None, or why the rack stays), ``steer_ratio``,
             ``wheel_angle`` (rad, + left: the mean front wheel angle asked
             for, at ``time``), and ``track`` (the GPS path of the whole
-            log as :meth:`log_track` gives it, or None)
+            log as :meth:`log_track` gives it, or None). ``measured`` and
+            ``logged`` retain gaps as NaN and omit channels with fewer
+            than two finite samples.
         """
         rc = self.engine.racechrono
         rp = self.engine.replay
@@ -926,21 +863,19 @@ class SuspensionSession(object):
             log = rc.read_csv(path)
             motion = rc.vehicle_motion(log, tuple(gyro_axes),
                                        tuple(gyro_signs))
-            t = motion['time']
-            inside = (t >= float(start)) & (t <= float(start) + float(length))
-            if inside.sum() < 2:
-                raise ValueError(f"the log has no samples from {start} s "
-                                 f"for {length} s (it lasts {t[-1]:.1f} s)")
-            tw = t[inside] - t[inside][0]
+            track = self._track(log)
+            vm = self._vehicle(stem, setups)
+            steer = 'steering_wheel' in motion and vm.steer_ratio is not None
+            inside, tw, start = _replay_window(
+                motion, float(start), float(length), steer, rc.MAX_GAP)
             speed = (float(np.mean(motion['speed'][inside]))
                      if 'speed' in motion else 20.0)
-            vm = self._vehicle(stem, setups)
             # The front wheels steer as logged when the log has the
             # steering wheel angle and the vehicle its steering ratio.
             rack, wheel, steering = None, None, "the log has no steering angle"
             if 'steering_wheel' in motion:
                 steering = "the vehicle file has no steer_ratio"
-                if vm.steer_ratio is not None:
+                if steer:
                     # The linkage of the model gives the rack travel of a
                     # wheel angle, with the side the rack moves to (a rack
                     # ahead of or behind the axle).
@@ -955,17 +890,42 @@ class SuspensionSession(object):
                 motion['ay'][inside], brake_bias=float(brake_bias),
                 drive_split=float(drive_split), speed=speed, record_dt=0.01,
                 rack=rack, rigid_tire=bool(rigid_tire))
-            measured = {key: motion[key][inside]
-                        for key in ('roll_rate', 'pitch_rate')
-                        if key in motion}
-            comparison = {key: rp.compare(run['time'], run[key], tw, value)
-                          for key, value in measured.items()}
+            if run.get('grip_warning'):
+                self.warnings.append(self._entry(
+                    'warning', 'vehicle', None, f"log: {run['grip_warning']}"))
+            if len(run['time']) < 2:
+                raise ValueError(run.get('stop_reason') or
+                                 "too few replay samples to plot")
+            if run.get('stop_reason'):
+                motion['notes'].append(
+                    f"partial replay through {run['time'][-1]:.3f} s: "
+                    f"{run['stop_reason']}")
+            angle = (np.zeros_like(run['time']) if wheel is None else
+                     np.interp(run['time'], tw, wheel))
+            count = np.searchsorted(tw, run['time'][-1], side='right')
+            tw = tw[:count]
+            measured, logged, comparison = {}, {}, {}
+            for key in ('roll_rate', 'pitch_rate', 'speed', 'yaw_rate',
+                        'steering_wheel'):
+                if key not in motion:
+                    continue
+                value = motion[key][inside][:count]
+                good = np.isfinite(value)
+                if good.sum() < 2:
+                    continue
+                if key in ('roll_rate', 'pitch_rate'):
+                    measured[key] = value
+                    comparison[key] = rp.compare(
+                        run['time'], run[key], tw[good], value[good])
+                else:
+                    logged[key] = value
         except Exception as exc:
             self.warnings.append(self._entry(
                 'error', 'vehicle', None, f"log replay failed: {exc}"))
             return {'completed': False, 'message': str(exc)}
         for note in motion['notes']:
-            self.warnings.append(self._entry('warning', 'vehicle', None,
+            level = getattr(note, 'level', 'warning')
+            self.warnings.append(self._entry(level, 'vehicle', None,
                                              f"log: {note}"))
         if steering is not None:
             self.warnings.append(self._entry(
@@ -974,13 +934,12 @@ class SuspensionSession(object):
         run.update({'completed': True, 'message': '', 'log_time': tw,
                     'steered': steering is None, 'unsteered': steering,
                     'steer_ratio': vm.steer_ratio,
-                    'track': self._track(log),
-                    'wheel_angle': (np.zeros_like(run['time'])
-                                    if wheel is None else
-                                    np.interp(run['time'], tw, wheel)),
+                    'track': track, 'wheel_angle': angle,
                     'rigid_tire': bool(rigid_tire),
                     'measured': measured, 'comparison': comparison,
-                    'notes': motion['notes'], 'speed': speed,
+                    'logged': logged,
+                    'notes': [str(note) for note in motion['notes']],
+                    'speed': speed,
                     'path': os.path.abspath(str(path)),
                     'start': float(start)})
         return run

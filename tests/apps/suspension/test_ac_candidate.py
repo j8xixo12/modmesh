@@ -49,8 +49,7 @@ class CandidateTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_one_tire_in_every_model(self):
-        # The multibody vehicle and the handling diagram use the Magic
-        # Formula of the AC data.
+        # The multibody vehicle uses the Magic Formula of the AC data.
         from solvcon.apps.suspension._ac_tire import ac_tire
 
         vm = vc.vehicle_model(self.tmp.name)

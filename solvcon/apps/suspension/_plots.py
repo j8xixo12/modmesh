@@ -17,9 +17,8 @@ import math
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
 
 from ... import pilot
 from ...pilot import visual
@@ -27,9 +26,9 @@ from ...pilot import visual
 __all__ = [
     'CURRENT_COLOR',
     'PREVIOUS_COLOR',
+    'GripCirclePlot',
     'KCPlot',
     'ReplayPlot',
-    'TrackPlot',
 ]
 
 CURRENT_COLOR = (31, 95, 168)
@@ -52,10 +51,18 @@ class KCPlot(visual.LinePlotWidget):
     def __init__(self, title, xlabel, ylabel, parent=None):
         super().__init__(title=title, xlabel=xlabel, ylabel=ylabel,
                          parent=parent)
-        self.setMinimumSize(220, 180)
+        self.setMinimumSize(200, 120)
         self.cursor = None
         self._dashed = set()
         self._markers = set()
+        #: The samples of each series, ``{label: (x, y)}`` arrays.
+        self._arrays = {}
+        #: The picture of the axes and the curves, and what it was painted
+        #: for.  A cursor that moves paints the picture and the cursor over
+        #: it, not the curves again.
+        self._picture = None
+        self._picture_key = None
+        self._revision = 0
 
     def _series_color(self, series):
         color = series.color
@@ -70,29 +77,41 @@ class KCPlot(visual.LinePlotWidget):
         """
         self.model = pilot.RPlotModel()
         self._dashed = set()
+        self._arrays = {}
         for label, xs, ys, color, dashed in curves:
             series = self.add_series(label, color=pilot.PlotColor(*color))
             # A column of a table is a strided view; the plot model takes
             # contiguous data only.
-            series.set_data(visual.plot_array(np.ascontiguousarray(xs)),
-                            visual.plot_array(np.ascontiguousarray(ys)))
+            xs = np.ascontiguousarray(xs, dtype='float64')
+            ys = np.ascontiguousarray(ys, dtype='float64')
+            series.set_data(visual.plot_array(xs), visual.plot_array(ys))
             series.line_width = 1.5
+            self._arrays[label] = (xs, ys)
             if dashed:
                 self._dashed.add(label)
+        self._revision += 1
         self.refresh()
 
     def set_markers(self, labels):
         """Draw the series named in ``labels`` as dots without a line
         (measured points)."""
         self._markers = set(labels)
+        self._revision += 1
         self.update()
 
     def markers(self, label):
         """Whether the series named ``label`` is drawn as dots."""
         return label in self._markers
 
+    def set_title(self, text):
+        """Rename the plot."""
+        self._title = text
+        self._revision += 1
+        self.update()
+
     def set_xlabel(self, text):
         self._xlabel = text
+        self._revision += 1
         self.update()
 
     def set_cursor(self, x):
@@ -108,54 +127,158 @@ class KCPlot(visual.LinePlotWidget):
 
     def data(self, label):
         """Return ``(x, y)`` lists of the series named ``label``."""
-        for it in range(self.model.size):
-            series = self.model.series(it)
-            if series.label == label:
-                return ([series.x(jt) for jt in range(series.size)],
-                        [series.y(jt) for jt in range(series.size)])
-        raise KeyError(label)
+        xs, ys = self._arrays[label]
+        return xs.tolist(), ys.tolist()
 
     def marker(self, label):
         """The ordinate of the series ``label`` at the cursor, linearly
         interpolated, or None outside it."""
         if self.cursor is None:
             return None
-        xs, ys = self.data(label)
+        xs, ys = self._arrays[label]
+        if len(xs) > 1 and np.all(np.diff(xs) > 0.0):
+            # A series over time: one lookup, not a walk over the samples.
+            if not xs[0] <= self.cursor <= xs[-1]:
+                return None
+            return float(np.interp(self.cursor, xs, ys))
         for it in range(len(xs) - 1):
             x0, x1 = xs[it], xs[it + 1]
             if min(x0, x1) <= self.cursor <= max(x0, x1):
                 if x1 == x0:
-                    return ys[it]
+                    return float(ys[it])
                 frac = (self.cursor - x0) / (x1 - x0)
-                return ys[it] + frac * (ys[it + 1] - ys[it])
+                return float(ys[it] + frac * (ys[it + 1] - ys[it]))
         return None
+
+    def _screen_points(self, label, rect):
+        """Return pixel coordinates and the indices after gaps in the curve.
+
+        The samples are mapped as arrays: a zoom or a pan draws every
+        curve of every plot of a replay again, and a call for each sample
+        made the wheel slow.  A series over time with more than four
+        samples for a pixel column keeps the first, the lowest, the
+        highest, and the last sample of each column.
+        """
+        xs, ys = self._arrays[label]
+        limits = self.limits()
+        ordered = len(xs) > 1 and bool(np.all(np.diff(xs) > 0.0))
+        if ordered:
+            # The part in sight, and a sample to each side of it.
+            first = max(0, int(np.searchsorted(xs, limits.xmin)) - 1)
+            last = min(len(xs), int(np.searchsorted(xs, limits.xmax)) + 1)
+            xs, ys = xs[first:last], ys[first:last]
+        keep = np.isfinite(xs) & np.isfinite(ys)
+        breaks = []
+        if not keep.all():
+            valid = np.flatnonzero(keep)
+            breaks = np.flatnonzero(np.diff(valid) > 1) + 1
+            xs, ys = xs[valid], ys[valid]
+        across = rect.left() + (xs - limits.xmin) / (
+            limits.xmax - limits.xmin) * rect.width()
+        down = rect.bottom() - (ys - limits.ymin) / (
+            limits.ymax - limits.ymin) * rect.height()
+        columns = max(1, math.ceil(rect.width() * self.devicePixelRatioF()))
+        if ordered and len(xs) > 4 * columns:
+            column = np.floor((across - across[0]) / max(
+                across[-1] - across[0], 1e-9) * (columns - 1)).astype(
+                    'int64')
+            starts = np.concatenate(
+                [[0], np.nonzero(np.diff(column))[0] + 1])
+            if len(breaks):
+                # A gap can split a column into two four-point groups.
+                starts = np.union1d(starts, breaks)
+                breaks = 4 * np.searchsorted(starts, breaks)
+            ends = np.concatenate([starts[1:], [len(xs)]]) - 1
+            middle = 0.5 * (across[starts] + across[ends])
+            across = np.repeat(middle, 4)
+            down = np.column_stack([
+                down[starts], np.minimum.reduceat(down, starts),
+                np.maximum.reduceat(down, starts), down[ends]]).ravel()
+        return across, down, breaks
 
     def _draw_series(self, painter, rect, to_screen):
         painter.save()
         painter.setClipRect(rect)
         for it in range(self.model.size):
             series = self.model.series(it)
-            points = self._drawn_points(series, rect)
-            if len(points) < 2:
+            across, down, breaks = self._screen_points(series.label, rect)
+            if len(across) < 2:
                 continue
+            points = [QPointF(x, y)
+                      for x, y in zip(across.tolist(), down.tolist())]
             color = self._series_color(series)
             pen = QPen(color)
             pen.setWidthF(series.line_width)
             if series.label in self._markers:
                 painter.setPen(pen)
                 painter.setBrush(color)
-                for x, y in points:
-                    painter.drawEllipse(QPointF(to_screen(x, y)), 2.5, 2.5)
+                for point in points:
+                    painter.drawEllipse(point, 2.5, 2.5)
                 continue
             if series.label in self._dashed:
                 pen.setStyle(Qt.DashLine)
             painter.setPen(pen)
-            painter.drawPolyline(
-                QPolygonF([to_screen(x, y) for x, y in points]))
+            start = 0
+            for end in (*breaks, len(points)):
+                if end - start >= 2:
+                    painter.drawPolyline(QPolygonF(points[start:end]))
+                start = end
         painter.restore()
 
+    def _draw_legend(self, painter, rect):
+        """Name each curve in its own color, inside the top right, in as
+        many columns as the height of the plot asks for: a low plot of
+        many curves has its names inside the frame."""
+        metrics = self.fontMetrics()
+        series = [self.model.series(it) for it in range(self.model.size)]
+        series = [one for one in series if one.label]
+        if not series:
+            return
+        line = metrics.height()
+        rows = max(1, min(len(series), (rect.height() - 8) // line))
+        columns = [series[at:at + rows] for at in range(0, len(series),
+                                                        rows)]
+        backing = QColor(self.palette().window().color())
+        backing.setAlpha(216)
+        right = rect.right() - 4
+        for column in reversed(columns):
+            width = max(metrics.horizontalAdvance(one.label)
+                        for one in column) + 8
+            box = QRect(right - width, rect.top() + 4, width,
+                        line * len(column))
+            painter.fillRect(box, backing)
+            for at, one in enumerate(column):
+                painter.setPen(QPen(self._series_color(one)))
+                painter.drawText(
+                    QRect(box.left(), box.top() + at * line, width, line),
+                    Qt.AlignRight | Qt.AlignVCenter, one.label)
+            right -= width
+
+    def _paint_picture(self):
+        """Paint the picture of the axes and the curves when what it shows
+        changed (the curves, the view, the size, or the palette)."""
+        limits = self.limits()
+        ratio = self.devicePixelRatioF()
+        key = (self._revision, self.width(), self.height(), ratio,
+               self.palette().cacheKey(),
+               None if limits is None else (limits.xmin, limits.xmax,
+                                            limits.ymin, limits.ymax))
+        if self._picture is not None and key == self._picture_key:
+            return
+        picture = QPixmap(max(1, round(self.width() * ratio)),
+                          max(1, round(self.height() * ratio)))
+        picture.setDevicePixelRatio(ratio)
+        picture.fill(self.palette().window().color())
+        painter = QPainter(picture)
+        self._paint(painter)
+        painter.end()
+        self._picture = picture
+        self._picture_key = key
+
     def paintEvent(self, event):
-        super().paintEvent(event)
+        self._paint_picture()
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._picture)
         limits = self.limits()
         if self.cursor is None or limits is None:
             return
@@ -163,7 +286,6 @@ class KCPlot(visual.LinePlotWidget):
             return
         rect = self._lineplot_rect()
         to_screen = self._mapper(rect)
-        painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         ink = QColor(self.palette().windowText().color())
         ink.setAlpha(140)
@@ -184,44 +306,123 @@ class KCPlot(visual.LinePlotWidget):
 
 
 class ReplayPlot(KCPlot):
+    """A plot over the time of a replay.  A press or a drag on the curves
+    moves the time shown (:attr:`seeked`); a drag with Shift held selects
+    the part that plays (:attr:`selected`); a drag with Ctrl held pans, the
+    wheel zooms, and a double click shows all of it again.  Plots that
+    :meth:`share_time` show the same part of the time.
+
+    :ivar interval: ``(start, end)`` (s) of the part that plays, or None
+        for all of it.
+    :ivar selection_enabled: Whether the plot has a replay to move in.
+    """
+
+    seeked = Signal(float)
     selected = Signal(float, float)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.selection_enabled = False
+        self.lift_time = None
         self.interval = None
         self._selection_start = None
-        self.setToolTip("Drag to select a replay interval; click to seek. "
-                        "Shift+drag to pan; wheel to zoom.")
+        self._seeking = False
+        self._time_peers = []
+        self._following = False
+        self.setToolTip("Click or drag: move the time.  Shift+drag: select "
+                        "the part that plays.  Ctrl+drag: pan.  Wheel: "
+                        "zoom.  Double click: show all.")
+
+    def _draw_legend(self, painter, rect):
+        # ChannelPlot lays out the legend below the time axis.
+        return
+
+    def share_time(self, others):
+        """Keep the time axis of the plots ``others`` the one of this plot:
+        a zoom or a pan here moves them too.  The ordinates stay apart;
+        they are different quantities."""
+        self._time_peers = [plot for plot in others if plot is not self]
+
+    def follow(self, other):
+        """Show the part of the time ``other`` shows: for a plot that
+        joins plots that share the time."""
+        limits = other.limits()
+        if limits is not None:
+            self._follow_time(other.model.auto_view, limits.xmin,
+                              limits.xmax)
+
+    def refresh(self):
+        super().refresh()
+        limits = self.limits()
+        if self._following or limits is None:
+            return
+        for peer in self._time_peers:
+            peer._follow_time(self.model.auto_view, limits.xmin, limits.xmax)
+
+    def _follow_time(self, whole, start, end):
+        """Show the time from ``start`` to ``end``, or all of it for
+        ``whole``, as a plot this one shares the time with does."""
+        if self.limits() is None:
+            return
+        # The refresh of this plot does not go back to the one it follows.
+        self._following = True
+        try:
+            if whole:
+                if not self.model.auto_view:
+                    self.reset_view()
+                return
+            own = self.model.view_limits()
+            if (own.xmin, own.xmax) != (start, end):
+                self.model.set_view_limits(pilot.PlotLimits2d(
+                    start, end, own.ymin, own.ymax))
+                self.refresh()
+        finally:
+            self._following = False
+
+    def _on_curves(self, event):
+        return (self.selection_enabled and self.limits() is not None
+                and event.button() == Qt.LeftButton
+                and self._lineplot_rect().contains(
+                    event.position().toPoint()))
 
     def mousePressEvent(self, event):
-        if (self.selection_enabled and self.limits() is not None
-                and event.button() == Qt.LeftButton
-                and not event.modifiers() & Qt.ShiftModifier
-                and self._lineplot_rect().contains(
-                    event.position().toPoint())):
-            self._selection_start = self._to_data(event.position())[0]
-            event.accept()
-        else:
+        if not self._on_curves(event) \
+                or event.modifiers() & Qt.ControlModifier:
             super().mousePressEvent(event)
+            return
+        time = self._to_data(event.position())[0]
+        if event.modifiers() & Qt.ShiftModifier:
+            self._selection_start = time
+        else:
+            self._seeking = True
+            self.seeked.emit(time)
+        event.accept()
 
     def mouseMoveEvent(self, event):
-        if self._selection_start is None:
+        time = self._to_data(event.position())[0] \
+            if self.limits() is not None else 0.0
+        if self._seeking:
+            self.seeked.emit(time)
+        elif self._selection_start is not None:
+            self.interval = tuple(sorted((self._selection_start, time)))
+            self.update()
+        else:
             super().mouseMoveEvent(event)
             return
-        end = self._to_data(event.position())[0]
-        self.interval = tuple(sorted((self._selection_start, end)))
-        self.update()
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if self._selection_start is None or event.button() != Qt.LeftButton:
+        if event.button() != Qt.LeftButton or not (
+                self._seeking or self._selection_start is not None):
             super().mouseReleaseEvent(event)
             return
-        start = self._selection_start
-        self._selection_start = None
-        end = self._to_data(event.position())[0]
-        self.selected.emit(*sorted((start, end)))
+        if self._seeking:
+            self._seeking = False
+        else:
+            start = self._selection_start
+            self._selection_start = None
+            end = self._to_data(event.position())[0]
+            self.selected.emit(*sorted((start, end)))
         event.accept()
 
     def paintEvent(self, event):
@@ -238,129 +439,146 @@ class ReplayPlot(KCPlot):
             painter.fillRect(
                 QRectF(left, rect.top(), right - left, rect.height()),
                 QColor(70, 150, 230, 45))
+        if self.lift_time is not None:
+            x = mapper(self.lift_time, self.limits().ymin).x()
+            color = display_color((190, 40, 60), self.palette())
+            painter.setPen(QPen(color, 2, Qt.DashDotLine))
+            painter.drawLine(QPointF(x, rect.top()),
+                             QPointF(x, rect.bottom()))
         if self.cursor is not None:
             x = mapper(self.cursor, self.limits().ymin).x()
             painter.setPen(QPen(self.palette().highlight().color(), 2))
             painter.drawLine(QPointF(x, rect.top()),
                              QPointF(x, rect.bottom()))
-            label_rect = rect.adjusted(6, 4, -6, -4)
-            label_rect.setWidth(110)
-            label_rect.setHeight(self.fontMetrics().height() + 4)
-            painter.fillRect(label_rect, self.palette().window())
-            painter.setPen(self.palette().windowText().color())
-            painter.drawText(label_rect, Qt.AlignVCenter | Qt.AlignLeft,
-                             f"t = {self.cursor:.2f} s")
 
 
-class TrackPlot(QWidget):
-    """The path of a driving log on a flat map (x east, y north), drawn to
-    scale: the whole path, the replayed part of it, and the place of the
-    3D frame.
+class GripCirclePlot(KCPlot):
+    """Longitudinal versus lateral acceleration with fixed reference
+    circles and a dot at the time shown. One g is as long on both axes.
 
-    :ivar window: ``(start, end)`` of the replayed part (s of the log), or
-        None.
-    :ivar cursor: The time (s of the log) of the place marker, or None.
+    Seen from above with the nose up: braking is down, and a left turn is
+    to the left.
+
+    :ivar time: The time (s) of the dot, or None.
     """
 
-    #: The margin (px) between the path and the edge of the widget.
-    MARGIN = 14
+    TRACE = "driven"
+    REFERENCES = (0.5, 1.0, 1.5)
+    #: The window is this much wider than the largest acceleration.
+    MARGIN = 1.15
+    #: The points of the circle.
+    CIRCLE_POINTS = 121
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(220, 180)
-        self._track = None
-        self._note = ""
-        self.window = None
-        self.cursor = None
-        self.set_track(None)
+        # Short names: the plot is narrow, and the name of the ordinate
+        # is beside the title.
+        super().__init__("G-G", "a_y [g], right +",
+                         "a_x [g]", parent=parent)
+        left, top, right, bottom = self.MARGINS
+        self.MARGINS = left, top, right, bottom + self.fontMetrics().height()
+        self.setToolTip(
+            "The accelerations of the log, seen from above with the nose "
+            "up: braking is down, a left turn is to the left. "
+            "Rings: 0.5, 1 and 1.5 g. The observed peak is not a grip "
+            "limit. The highlighted trace covers the last second.")
+        self.time = None
+        self._times = None
+        self.largest = 0.0
 
-    def set_track(self, track, note="Open a log with a GPS position to see "
-                                    "its path."):
-        """Show a path (dict with ``time``, ``x``, ``y``; see
-        :meth:`SuspensionSession.log_track`), or ``note`` for None.  The
-        replayed part and the place marker of the last path go."""
-        self._track = None if track is None else {
-            key: np.asarray(track[key], dtype='float64')
-            for key in ('time', 'x', 'y')}
-        self._note = note
-        self.window = self.cursor = None
+    def set_trace(self, time, forward, left):
+        """Show the accelerations ``forward`` and ``left`` (g, to the
+        front and to the left of the car) at ``time`` (s); None for
+        ``time`` shows nothing."""
+        self.time = None
+        if time is None:
+            self._times = None
+            self.largest = 0.0
+            self.set_title("G-G")
+            self.set_curves([])
+            return
+        self._times = np.asarray(time, dtype='float64')
+        right = -np.asarray(left, dtype='float64')
+        forward = np.asarray(forward, dtype='float64')
+        self.largest = float(np.hypot(right, forward).max())
+        turn = np.linspace(0.0, 2.0 * math.pi, self.CIRCLE_POINTS,
+                           dtype='float64')
+        self.set_title(f"Observed peak: {self.largest:.2f} g")
+        rings = [(f"{radius:g} g", radius * np.cos(turn),
+                  radius * np.sin(turn), (125, 125, 125), True)
+                 for radius in self.REFERENCES]
+        self.set_curves(rings + [
+            (self.TRACE, right, forward, CURRENT_COLOR, False)])
+
+    def _draw_legend(self, painter, rect):
+        # Name the rings in the margin instead of covering the trace.
+        painter.setPen(self.palette().windowText().color())
+        height = self.fontMetrics().height()
+        labels = ", ".join(f"{r:g}" for r in self.REFERENCES)
+        painter.drawText(QRect(0, self.height() - 2 * height,
+                               self.width(), height),
+                         Qt.AlignCenter, f"Rings: {labels} g")
+
+    def set_time(self, time):
+        """Put the dot at ``time`` (s); None takes it away."""
+        self.time = time
         self.update()
 
-    def set_window(self, window):
-        self.window = None if window is None else (float(window[0]),
-                                                   float(window[1]))
-        self.update()
-
-    def set_cursor(self, time):
-        self.cursor = None if time is None else float(time)
-        self.update()
-
-    def track(self):
-        """The path shown (``time``, ``x``, ``y`` arrays), or None."""
-        return self._track
-
-    def window_points(self):
-        """``(x, y)`` of the replayed part of the path (empty arrays
-        without one)."""
-        track = self._track
-        if track is None or self.window is None:
-            return np.zeros(0), np.zeros(0)
-        inside = ((track['time'] >= self.window[0])
-                  & (track['time'] <= self.window[1]))
-        return track['x'][inside], track['y'][inside]
-
-    def cursor_point(self):
-        """``(x, y)`` of the place marker on the path, or None."""
-        track = self._track
-        if track is None or self.cursor is None:
+    def point(self):
+        """The accelerations at the dot, ``(to the right, forward)`` in g,
+        or None without a dot."""
+        if self.time is None or self._times is None \
+                or not self._times[0] <= self.time <= self._times[-1]:
             return None
-        if not track['time'][0] <= self.cursor <= track['time'][-1]:
-            return None
-        return (float(np.interp(self.cursor, track['time'], track['x'])),
-                float(np.interp(self.cursor, track['time'], track['y'])))
+        right, forward = self._arrays[self.TRACE]
+        return (float(np.interp(self.time, self._times, right)),
+                float(np.interp(self.time, self._times, forward)))
 
-    def _mapper(self):
-        """The map from a path point (m) to the widget (px): one scale for
-        both axes, north up, the path centered."""
-        track = self._track
-        lo = np.array([track['x'].min(), track['y'].min()])
-        hi = np.array([track['x'].max(), track['y'].max()])
-        size = np.array([self.width(), self.height()]) - 2.0 * self.MARGIN
-        scale = float(np.min(size / np.maximum(hi - lo, 1e-9)))
-        center = 0.5 * (lo + hi)
+    def recent_trace(self):
+        """Return (right, forward) pairs for the second up to the dot."""
+        point = self.point()
+        if point is None:
+            return []
+        start = max(self._times[0], self.time - 1.0)
+        first = self._times.searchsorted(start, side='right')
+        last = self._times.searchsorted(self.time)
+        right, forward = self._arrays[self.TRACE]
+        trace = [(np.interp(start, self._times, right),
+                  np.interp(start, self._times, forward))]
+        trace.extend(zip(right[first:last], forward[first:last]))
+        trace.append(point)
+        return trace
 
-        def to_screen(x, y):
-            return QPointF(
-                0.5 * self.width() + scale * (x - center[0]),
-                0.5 * self.height() - scale * (y - center[1]))
-        return to_screen
+    def _calc_limits(self):
+        if self._times is None or not self.model.auto_view:
+            return super()._calc_limits()
+        # The same length of a g on both axes, about the origin.
+        rect = self._lineplot_rect()
+        radius = max(self.largest, self.REFERENCES[-1])
+        per_pixel = (2.0 * self.MARGIN * radius
+                     / min(rect.width(), rect.height()))
+        across = 0.5 * rect.width() * per_pixel
+        along = 0.5 * rect.height() * per_pixel
+        return pilot.PlotLimits2d(-across, across, -along, along)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.refresh()
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        ink = QColor(self.palette().windowText().color())
-        if self._track is None:
-            painter.setPen(ink)
-            painter.drawText(self.rect().adjusted(8, 8, -8, -8),
-                             Qt.AlignCenter | Qt.TextWordWrap, self._note)
+        super().paintEvent(event)
+        trace = self.recent_trace()
+        if not trace or self.limits() is None:
             return
-        to_screen = self._mapper()
-        track = self._track
-        ink.setAlpha(110)
-        painter.setPen(QPen(ink, 1.0))
-        painter.drawPolyline(QPolygonF(
-            [to_screen(x, y) for x, y in zip(track['x'], track['y'])]))
-        xs, ys = self.window_points()
-        if len(xs) > 1:
-            painter.setPen(QPen(display_color(CURRENT_COLOR,
-                                              self.palette()), 3.0))
-            painter.drawPolyline(QPolygonF(
-                [to_screen(x, y) for x, y in zip(xs, ys)]))
-        point = self.cursor_point()
-        if point is not None:
-            color = self.palette().highlight().color()
-            painter.setPen(QPen(self.palette().window().color(), 1.5))
-            painter.setBrush(color)
-            painter.drawEllipse(to_screen(*point), 5.5, 5.5)
+        rect = self._lineplot_rect()
+        painter = QPainter(self)
+        painter.setClipRect(rect)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        mapper = self._mapper(rect)
+        color = display_color(PREVIOUS_COLOR, self.palette())
+        painter.setPen(QPen(color, 3.0))
+        painter.drawPolyline(QPolygonF([mapper(*xy) for xy in trace]))
+        painter.setPen(QPen(self.palette().window().color(), 1.5))
+        painter.setBrush(color)
+        painter.drawEllipse(mapper(*trace[-1]), 5.5, 5.5)
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

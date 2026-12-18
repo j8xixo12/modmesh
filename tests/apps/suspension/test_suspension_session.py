@@ -14,6 +14,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -338,54 +339,15 @@ class VehicleAnalysisTC(unittest.TestCase):
     """The analyses of the session (validated in the tests of the
     suspension package)."""
 
-    def test_vehicle_setup_and_handling(self):
+    def test_vehicle_setup_and_readouts(self):
         sess = _session.SuspensionSession(ENGINE)
         setups = sess.vehicle_setup('coilover_car')
         self.assertEqual(60.0, setups['front']['spring_rate'])
         self.assertIn('arb_rate', setups['rear'])
-        base = sess.run_handling('coilover_car', setups)
-        self.assertTrue(base['completed'], base['message'])
-        stiff = dict(setups, rear=dict(setups['rear'], arb_rate=80.0))
-        stiff['front'] = dict(setups['front'], arb_rate=5.0)
-        loose = sess.run_handling('coilover_car', stiff)
-        self.assertEqual('front', base['limited_by'])
-        self.assertEqual('rear', loose['limited_by'])
         ro = sess.vehicle_readouts('coilover_car', setups)
         self.assertTrue(ro['completed'], ro['message'])
         self.assertGreater(ro['front']['roll_stiffness'],
                            ro['front']['roll_stiffness_springs'])
-
-    def test_braking_and_traction(self):
-        sess = _session.SuspensionSession(ENGINE)
-        out = sess.run_longitudinal('coilover_car', 0.65, 0.0)
-        self.assertTrue(out['completed'], out['message'])
-        self.assertEqual('rear', out['brake']['locks'])
-        self.assertEqual('rear', out['traction']['spins'])
-        self.assertGreater(out['braking']['pitch'], 0.0)
-        self.assertLess(out['driving']['pitch'], 0.0)
-        self.assertAlmostEqual(out['braking']['anti'][0],
-                               out['formula']['anti_dive'], delta=0.03)
-        front = sess.run_longitudinal('coilover_car', 0.85, 1.0)
-        self.assertEqual('front', front['brake']['locks'])
-        self.assertEqual('front', front['traction']['spins'])
-        self.assertLess(front['traction']['limit'],
-                        out['traction']['limit'])
-
-    def test_vehicle_cornering_and_step_steer(self):
-        sess = _session.SuspensionSession(ENGINE)
-        stems = [stem for stem, _ in sess.vehicles()]
-        self.assertIn('road_car', stems)
-        out = sess.run_vehicle('road_car', (0.0, 0.05, 0.1))
-        self.assertTrue(out['completed'], out['message'])
-        self.assertGreater(out['understeer'], 0.0)
-        self.assertTrue(0.3 < out['steady']['lltd'] < 0.7)
-        run = sess.run_step_steer('road_car', 72.0, 1.0,
-                                  understeer=out['understeer'],
-                                  duration=3.0)
-        self.assertTrue(run['completed'], run['message'])
-        self.assertAlmostEqual(run['steady']['yaw_rate'],
-                               run['bicycle_yaw_rate'],
-                               delta=0.03 * abs(run['bicycle_yaw_rate']))
 
 
 @requires_engine
@@ -397,14 +359,91 @@ class LogReplayTC(unittest.TestCase):
     DATA = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir,
                         'data', 'multibody', 'racechrono_synthetic')
 
+    def test_delayed_can_and_partial_run(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'can.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),latitude,longitude,lateral_acc (G),"
+                           "speed (m/s),gyro_x (rad/s),gyro_z (rad/s)\n"
+                           "0,24,120,,20,,\n5,24,120.1,,20,,\n"
+                           "10.492,24,120.2,0,20,,\n"
+                           "10.592,24,120.3,0,20,1,3\n"
+                           "10.692,24,120.4,0,20,2,4\n")
+            early = sess.run_log_replay('road_car', path, 0, 5)
+            self.assertFalse(early['completed'])
+            self.assertEqual(['error'], [w['level'] for w in sess.warnings])
+            self.assertIn('10.492', early['message'])
+            partial = {
+                'time': np.array([0., .15], dtype='float64'),
+                'stop_reason': 'diverged at 0.157 s', 'lift_time': .1,
+                'grip_warning': 'demand exceeds tire grip at 0.090 s',
+                'roll_rate': np.zeros(2, dtype='float64'),
+            }
+            with mock.patch.object(ENGINE.replay, 'acceleration_replay',
+                                   return_value=partial):
+                out = sess.run_log_replay('road_car', path, 0, 11)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertEqual(10.492, out['start'])
+        self.assertEqual(.1, out['lift_time'])
+        self.assertEqual(0., out['track']['time'][0])
+        np.testing.assert_allclose(out['log_time'], [0, .1])
+        np.testing.assert_equal(out['logged']['speed'], [20, 20])
+        self.assertNotIn('yaw_rate', out['logged'])
+        self.assertNotIn('roll_rate', out['measured'])
+        self.assertFalse(out['comparison'])
+        messages = ' '.join(w['message'] for w in sess.warnings
+                            if w['level'] == 'warning')
+        self.assertIn('no longitudinal acceleration', messages)
+        self.assertIn('clipped', messages)
+        self.assertIn('partial replay through 0.150 s: diverged at 0.157 s',
+                      messages)
+        self.assertEqual(1, messages.count(out['grip_warning']))
+
+    def test_optional_gaps_keep_log_time(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gyro.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),lateral_acc (G),gyro_x (rad/s),"
+                           "gyro_z (rad/s)\n0,0,,\n0.1,0,1,3\n0.2,0,2,4\n")
+            run = {'time': np.array([0., .21], dtype='float64'),
+                   'roll_rate': np.zeros(2, dtype='float64')}
+            with mock.patch.object(ENGINE.replay, 'acceleration_replay',
+                                   return_value=run):
+                out = sess.run_log_replay('road_car', path, 0, 1)
+        self.assertTrue(out['completed'], out['message'])
+        np.testing.assert_equal(out['measured']['roll_rate'], [np.nan, 1, 2])
+        np.testing.assert_equal(out['logged']['yaw_rate'], [np.nan, 3, 4])
+        self.assertAlmostEqual(out['comparison']['roll_rate']['rms_measured'],
+                               math.sqrt(2.5))
+
+    def test_gap_in_required_input(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gap.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),lateral_acc (G)\n"
+                           "0,0\n0.1,0\n1,\n2,0\n2.1,0\n")
+            out = sess.run_log_replay('road_car', path, 0, 3)
+        self.assertFalse(out['completed'])
+        self.assertIn('gap', out['message'])
+
     def test_the_model_roll_rate_comes_back(self):
         import csv
         sess = _session.SuspensionSession(ENGINE)
         source = os.path.join(self.DATA, 'session_v3.csv')
         first = sess.run_log_replay('road_car', source, 1.0, 4.0)
         self.assertTrue(first['completed'], first['message'])
-        self.assertTrue(any("flipped" in w['message']
+        self.assertTrue(any(w['level'] == 'warning' and
+                            "flipped" in w['message']
                             for w in sess.warnings))
+        self.assertTrue(any(w['level'] == 'info' and
+                            "gyro yaw rate matches" in w['message']
+                            for w in sess.warnings))
+        self.assertTrue(first['notes'])
+        for note in first['notes']:
+            self.assertIs(type(note), str)
         with open(source, newline='') as fobj:
             rows = list(csv.reader(fobj))
         head = next(k for k, row in enumerate(rows)

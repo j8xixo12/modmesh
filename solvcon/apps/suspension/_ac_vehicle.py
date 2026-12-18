@@ -137,27 +137,19 @@ def vehicle_model(data_dir):
 
 def run(data_dir):
     from solvcon import multibody
-    from solvcon.multibody.suspension import car, longitudinal
+    from solvcon.multibody.suspension import car
     from solvcon.multibody.suspension.car import VehicleModel
 
     data = vehicle_data(data_dir)
     vm = VehicleModel(data)
     turning = car.steady_state(multibody, vm, [0.0, 0.1, 0.2])
     symmetric = car.steady_state(multibody, vm, [0.0, 0.1, -0.1])
-    braking = longitudinal.steady_state(
-        multibody, vm, [0.0, -0.1, -0.2], brake_bias=0.76
-    )
     turning_loads = np.asarray(turning['loads'])
-    braking_loads = np.asarray(braking['loads'])
     weight = (vm.sprung_mass
               + 2 * (vm.front.upright_mass + vm.front.rack_mass)
               + 2 * vm.rear.upright_mass) * GRAVITY
     if not np.allclose(turning_loads.sum(axis=1), weight, rtol=5e-4):
         raise AssertionError('Cornering loads do not balance vehicle weight')
-    if not np.allclose(braking_loads.sum(axis=1), weight, rtol=5e-4):
-        raise AssertionError('Braking loads do not balance vehicle weight')
-    if not braking_loads[-1, :2].sum() > braking_loads[0, :2].sum():
-        raise AssertionError('Front load must increase while braking')
     symmetry = float(
         np.max(
             np.abs(symmetric['loads'][1] - symmetric['loads'][2][[1, 0, 3, 2]])
@@ -176,18 +168,10 @@ def run(data_dir):
             'loads_N': turning_loads.tolist(),
             'roll_rad': turning['roll'].tolist(),
         },
-        'braking': {
-            'acceleration_g': braking['a_x'].tolist(),
-            'loads_N': braking_loads.tolist(),
-            'pitch_rad': braking['pitch'].tolist(),
-        },
         'validation': {
             'static_weight_N': weight,
             'max_cornering_weight_residual_N': float(
                 np.max(np.abs(turning_loads.sum(axis=1) - weight))
-            ),
-            'max_braking_weight_residual_N': float(
-                np.max(np.abs(braking_loads.sum(axis=1) - weight))
             ),
             'left_right_symmetry_residual_N': symmetry,
         },

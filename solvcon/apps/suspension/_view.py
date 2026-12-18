@@ -45,7 +45,7 @@ SPRING_COLOR = (0.10, 0.50, 0.20)
 SELECT_COLOR = (0.95, 0.55, 0.05)
 FORCE_COLOR = (0.85, 0.10, 0.10)
 ROAD_COLOR = (0.45, 0.45, 0.45)
-GRID_COLOR = (0.80, 0.80, 0.80)
+GRID_COLOR = (0.83, 0.86, 0.90)
 HOVER_COLOR = (0.10, 0.55, 0.95)
 PICK_COLOR = (0.90, 0.10, 0.60)
 
@@ -57,7 +57,7 @@ OVERLAYS = {
     'roll_center': (0.85, 0.35, 0.10),
     'patch_path': (0.20, 0.60, 0.60),
     'road_profile': (0.35, 0.25, 0.15),
-    'vehicle_body': (0.45, 0.45, 0.50),
+    'vehicle_body': (0.04, 0.30, 0.72),
 }
 
 #: The mouse mappings of the widget, with the help text of each.
@@ -108,6 +108,38 @@ def _domain_handle(container):
         if 'solvcon::RDomainWidget' == child.metaObject().className():
             return child
     return None
+
+
+def detach_widget(mgr, layout, *place):
+    """Make a pilot 3D widget and move it out of its MDI sub-window into
+    ``layout`` (at the grid cell ``place``), for a view that is no
+    sub-window of its own.  The sub-window that was active stays active.
+
+    :return: ``(widget, handle)``: the pilot ``RDomainWidget`` and its Qt
+        handle
+    """
+    mdi = mgr.mdiArea
+    active = mdi.activeSubWindow()
+    widget = mgr.add3DWidget()
+    subwin = mdi.activeSubWindow()
+    handle = _domain_handle(subwin.widget())
+    subwin.widget().layout().removeWidget(handle)
+    layout.addWidget(handle, *place)
+    subwin.close()
+    if active is not None:
+        mdi.setActiveSubWindow(active)
+    return widget, handle
+
+
+def _turn_from_x(direction):
+    """The Euler parameters (scalar first) of the shortest turn of the x
+    axis to the unit vector ``direction``."""
+    quat = np.array([1.0 + direction[0], 0.0, -direction[2], direction[1]])
+    norm = np.linalg.norm(quat)
+    if norm < 1.e-9:
+        # Opposite to x: half a turn about z.
+        return (0.0, 0.0, 0.0, 1.0)
+    return tuple(float(v) for v in quat / norm)
 
 
 class Pane(object):
@@ -261,6 +293,11 @@ class CornerView(object):
     #: see-through always, so the suspension inside stays in sight.
     SHELL = 'vehicle_shell'
     SHELL_LOOK = ((0.75, 0.10, 0.12), 0.18)
+    #: The surfaces of a link and of a spring (its coil and its damper):
+    #: (name prefix, color, (roughness, metalness)).
+    ROD_LOOK = ('rod_', (0.48, 0.54, 0.62), (0.32, 0.75))
+    COIL_LOOK = ('coil_', (0.16, 0.56, 0.35), (0.3, 0.65))
+    DAMPER_LOOK = ('damper_', (0.55, 0.59, 0.65), (0.28, 0.8))
     #: Length in mm of the longest force arrow.
     ARROW_LENGTH = 150.0
     #: A hardpoint is picked within this many pixels of the cursor.
@@ -393,7 +430,7 @@ class CornerView(object):
         pane.handle.installEventFilter(filt)
         self._filters.append(filt)
         self.panes.append(pane)
-        pane.surface_cache = {}
+        pane.rods = {}
         pane.shell = None
         self._palette_key = None
 
@@ -839,15 +876,10 @@ class CornerView(object):
     def _create_quad_panes(self):
         grid = self._grid_host.layout()
         for name, row, col in self.QUAD_VIEWS:
-            widget = self._mgr.add3DWidget()
-            subwin = self._mdi.activeSubWindow()
-            handle = _domain_handle(subwin.widget())
-            subwin.widget().layout().removeWidget(handle)
-            grid.addWidget(handle, row, col)
-            subwin.close()
-            pane = Pane(widget, handle, fixed=name)
+            pane = Pane(*detach_widget(self._mgr, grid, row, col),
+                        fixed=name)
             self._add_pane(pane)
-            pane.label = QLabel(name.capitalize(), handle)
+            pane.label = QLabel(name.capitalize(), pane.handle)
             pane.label.setStyleSheet(
                 "QLabel { background: rgba(255, 255, 255, 200); "
                 "padding: 2px; font-weight: bold; }")
@@ -1159,6 +1191,12 @@ class CornerView(object):
         if self.widget is None:
             return
         self._geometries = list(geometries)
+        # The links of other geometries have other lengths: their surfaces
+        # are made again at the next pose.
+        for pane in self.panes:
+            for name in pane.rods:
+                pane.widget.setObjectVisible(name, False)
+            pane.rods = {}
         # Adding a mesh reframes the widget camera to its default; keep the
         # camera the user had.
         before = [pane.state() for pane in self.panes]
@@ -1197,7 +1235,7 @@ class CornerView(object):
         ends = self._grid_ends if (self.grid_shown
                                    and self._grid is not None) else []
         for pane in self.panes:
-            color = (0.20, 0.24, 0.30) if self._dark else GRID_COLOR
+            color = (0.14, 0.17, 0.22) if self._dark else GRID_COLOR
             pane.widget.setObjectSegments("grid", _points(ends), *color)
         self._update_hud()
 
@@ -1243,13 +1281,6 @@ class CornerView(object):
         self.points = points
         springs = [name for name in segments
                    if name in {'spring' + g.suffix for g in geometries}]
-        # The highlight is left out of its own group: a line drawn twice
-        # at the same depth keeps the color drawn first.
-        links = [end for name, ends in segments.items()
-                 if name not in springs and name != selected
-                 for end in ends]
-        spring = [end for name in springs if name != selected
-                  for end in segments[name]]
         chosen = segments.get(selected, ())
         # The bar of each axle: the corners come in (left, right) pairs.
         arb = []
@@ -1266,25 +1297,6 @@ class CornerView(object):
             for _, point, force in forces:
                 arrows.extend(_scene.arrow_segments(point, force * scale))
         overlays = overlays or {}
-        rods = _appearance.link_surface(links)
-        coils = _appearance.spring_surface(spring)
-        dampers = _appearance.link_surface(spring, radius=5.0)
-        surfaces = []
-        for name, data, color, material in (
-                ('link_rods', rods, (0.48, 0.54, 0.62), (0.32, 0.75)),
-                ('spring_coils', coils, (0.16, 0.56, 0.35), (0.3, 0.65)),
-                ('spring_dampers', dampers, (0.55, 0.59, 0.65),
-                 (0.28, 0.8))):
-            if data is None:
-                surfaces.append((name, None, None, color, material))
-            else:
-                positions, normals, indices = data
-                key = (positions.tobytes(), normals.tobytes(),
-                       indices.tobytes())
-                arrays = (core.SimpleArrayFloat32(array=positions),
-                          core.SimpleArrayFloat32(array=normals),
-                          core.SimpleArrayUint32(array=indices))
-                surfaces.append((name, arrays, key, color, material))
         for pane in self.panes:
             widget = pane.widget
             before = pane.state()
@@ -1300,17 +1312,18 @@ class CornerView(object):
                 widget.setObjectTransform(
                     self.SHELL, *[float(v) for v in trans], 1.0, 1.0, 1.0,
                     *[float(v) for v in pose[chassis][1]])
-            for name, arrays, key, color, material in surfaces:
-                if (name in pane.surface_cache
-                        and pane.surface_cache[name] == key):
-                    continue
-                if arrays is None:
-                    widget.removeObject(name)
-                else:
-                    widget.updateSurfaceObject(name, *arrays)
-                    widget.setObjectColor(name, *color)
-                    widget.setObjectMaterial(name, *material)
-                pane.surface_cache[name] = key
+            shown = set()
+            for name, (start, end) in segments.items():
+                looks = (self.COIL_LOOK, self.DAMPER_LOOK) \
+                    if name in springs else (self.ROD_LOOK,)
+                for look in looks:
+                    if self._place_rod(pane, look, name, start, end,
+                                       name != selected):
+                        shown.add(look[0] + name)
+            for name, rod in pane.rods.items():
+                if name not in shown and rod[1]:
+                    widget.setObjectVisible(name, False)
+                    rod[1] = False
             widget.setObjectSegments("selected", _points(chosen),
                                      *SELECT_COLOR)
             widget.setObjectSegments("arb", _points(arb), *SPRING_COLOR)
@@ -1329,6 +1342,52 @@ class CornerView(object):
         if self.measuring and self.measure_points:
             self._draw_measure()
         self._update_hud()
+
+    def _place_rod(self, pane, look, name, start, end, visible):
+        """Put the surface of the link or spring ``name`` between ``start``
+        and ``end`` (mm) in ``pane``.  The surface is made once, along x
+        from the origin, and then only moved: a spring is stretched along
+        its axis.
+
+        :param look: :attr:`ROD_LOOK`, :attr:`COIL_LOOK`, or
+            :attr:`DAMPER_LOOK`
+        :return: whether the surface is in sight
+        """
+        prefix, color, material = look
+        obj = prefix + name
+        start = np.asarray(start, dtype='float64')
+        direction = np.asarray(end, dtype='float64') - start
+        length = float(np.linalg.norm(direction))
+        widget = pane.widget
+        rod = pane.rods.get(obj)
+        if rod is None:
+            ends = [(0.0, 0.0, 0.0), (length, 0.0, 0.0)]
+            if look is self.COIL_LOOK:
+                data = _appearance.spring_surface(ends)
+            else:
+                data = _appearance.link_surface(
+                    ends, radius=5.0 if look is self.DAMPER_LOOK else 4.0)
+            if data is None:
+                return False
+            positions, normals, indices = data
+            widget.updateSurfaceObject(
+                obj, core.SimpleArrayFloat32(array=positions),
+                core.SimpleArrayFloat32(array=normals),
+                core.SimpleArrayUint32(array=indices))
+            widget.setObjectColor(obj, *color)
+            widget.setObjectMaterial(obj, *material)
+            # The surface of this name of other geometries was hidden.
+            widget.setObjectVisible(obj, True)
+            rod = pane.rods[obj] = [length, True]
+        visible = visible and length > 1.e-6
+        if visible:
+            widget.setObjectTransform(
+                obj, *[float(v) for v in start], length / rod[0], 1.0, 1.0,
+                *_turn_from_x(direction / length))
+        if visible != rod[1]:
+            widget.setObjectVisible(obj, visible)
+            rod[1] = visible
+        return visible
 
     def model_of(self, body):
         """The 4x4 model transform of a body object, row-major, or None."""

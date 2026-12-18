@@ -653,9 +653,10 @@ def vehicle_view_pose(vpose):
 
 
 def vehicle_body_segments(geometries, pose, height=(0.15, 0.75)):
-    """Segment ends (mm) of a box outline of the body over the four
-    corners, moved with the chassis: the roll, pitch, and heave of the
-    sprung mass at a glance."""
+    """Segment ends (mm) of a schematic body moving with the chassis.
+
+    The two heights (m) locate the sill and the base of the windows.
+    """
     lo = np.min([g.hp['wheel_center'] for g in geometries], axis=0)
     hi = np.max([g.hp['wheel_center'] for g in geometries], axis=0)
     # The hardpoints are in mm; the heights in m.
@@ -674,6 +675,18 @@ def vehicle_body_segments(geometries, pose, height=(0.15, 0.75)):
                     ((i >> 2) & 1, (i >> 1) & 1, i & 1),
                     ((j >> 2) & 1, (j >> 1) & 1, j & 1))):
                 ends += [moved[i], moved[j]]
+    # A longer hood than trunk distinguishes the front during playback.
+    wheelbase = hi[0] - lo[0]
+    rear, front = lo[0], hi[0] - 0.15 * wheelbase
+    inset = 0.20 * wheelbase
+    roof = zs[1] + 0.75 * (zs[1] - zs[0])
+    for y in ys:
+        a = trans + rot @ (rear + inset, y, roof)
+        b = trans + rot @ (front - inset, y, roof)
+        ends += [trans + rot @ (rear, y, zs[1]), a, a, b,
+                 b, trans + rot @ (front, y, zs[1])]
+    for x in (rear + inset, front - inset):
+        ends.extend(trans + rot @ (x, y, roof) for y in ys)
     return ends
 
 
