@@ -960,6 +960,45 @@ class VehicleUITC(_Fixture, unittest.TestCase):
             telemetry.show_time(time, {'speed_log': speed})
             self.assertEqual("Speed --", label.text())
 
+    def test_wheel_loads_share_a_scale_across_corners_and_frames(self):
+        feature = self._open(vehicle='road_car')
+        self._replay(feature)
+        tab = feature.analysis.vehicle
+        out = feature.results.get(feature.session.vehicle_stem)
+        loads = np.zeros_like(out['loads'], dtype='float64')
+        loads[0] = [5340, 4610, 3480, 2590]
+        loads[1] = [np.nan, 0, -1, 8000]
+        tab.show_replay(dict(out, loads=loads))
+        tab.show_replay_time(out['time'][0])
+        view = tab.telemetry.wheel_loads
+        view.layout().activate()
+        for wheel, text, fraction in (
+                ('fl', "5.34 kN", 0.6675), ('fr', "4.61 kN", 0.57625),
+                ('rl', "3.48 kN", 0.435), ('rr', "2.59 kN", 0.32375)):
+            key = 'load_' + wheel
+            label = view.labels[key]
+            self.assertEqual(text, label.text())
+            center = label.geometry().center()
+            self.assertEqual(wheel[1] == 'l', center.x() < view.width() / 2)
+            self.assertEqual(wheel[0] == 'f', center.y() < view.height() / 2)
+            bar = view.bars[key]
+            self.assertAlmostEqual(fraction, bar.value() / bar.maximum())
+
+        tab.show_replay_time(out['time'][1])
+        self.assertEqual("--", view.labels['load_fl'].text())
+        for key in ('load_fr', 'load_rl'):
+            self.assertEqual("UNLOADED", view.labels[key].text())
+            self.assertEqual(0, view.bars[key].value())
+        bar = view.bars['load_rr']
+        self.assertEqual(bar.maximum(), bar.value())
+        tab.show_replay(dict(out, loads=loads / 2))
+        self.assertEqual("4.00 kN", view.labels['load_rr'].text())
+        self.assertEqual(bar.maximum(), bar.value())
+        tab.clear_results()
+        for key, label in view.labels.items():
+            self.assertEqual("--", label.text())
+            self.assertEqual(0, view.bars[key].value())
+
     def test_replay_readouts_follow_the_frame_and_show_partial_results(self):
         feature = self._open(vehicle='road_car')
         self._replay(feature)

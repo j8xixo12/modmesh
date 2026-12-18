@@ -13,10 +13,12 @@ filled by the app from the session, so the panel holds no result.
 import os
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QPlainTextEdit, QPushButton,
+                               QLabel, QPlainTextEdit, QProgressBar,
+                               QPushButton,
                                QScrollArea, QSlider, QSpinBox,
                                QTabWidget, QToolButton, QVBoxLayout,
                                QWidget)
@@ -219,12 +221,129 @@ class ResultSummary(QLabel):
                         else self._short)
 
 
+class _CarOutline(QWidget):
+    """Plan view with a schematic center of gravity."""
+
+    def sizeHint(self):
+        return QSize(96, 168)
+
+    def paintEvent(self, event):
+        size = self.sizeHint()
+        scale = min(self.width() / size.width(), self.height() / size.height())
+        dark = self.palette().window().color().lightness() < 128
+        body = QColor("#647e93" if dark else "#aec3d3")
+        glass = QColor("#263c50" if dark else "#526c81")
+        tires = QColor("#a1abb4" if dark else "#39434d")
+
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.translate(self.width() / 2, self.height() / 2)
+            painter.scale(scale, scale)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(tires)
+            for x in (-47, 35):
+                for y in (-65, 37):
+                    painter.drawRoundedRect(x, y, 12, 28, 4, 4)
+
+            hull = QPainterPath()
+            hull.moveTo(0, -83)
+            hull.cubicTo(31, -83, 38, -76, 38, -48)
+            hull.cubicTo(38, -26, 32, -17, 32, 1)
+            hull.cubicTo(32, 22, 39, 31, 39, 50)
+            hull.cubicTo(39, 80, 36, 83, 0, 83)
+            hull.cubicTo(-36, 83, -39, 80, -39, 50)
+            hull.cubicTo(-39, 31, -32, 22, -32, 1)
+            hull.cubicTo(-32, -17, -38, -26, -38, -48)
+            hull.cubicTo(-38, -76, -31, -83, 0, -83)
+            painter.fillPath(hull, body)
+
+            windows = QPainterPath()
+            windows.moveTo(-29, -40)
+            windows.quadTo(0, -54, 29, -40)
+            windows.lineTo(22, -14)
+            windows.quadTo(0, -20, -22, -14)
+            windows.closeSubpath()
+            windows.moveTo(-22, 28)
+            windows.quadTo(0, 33, 22, 28)
+            windows.lineTo(28, 49)
+            windows.quadTo(0, 58, -28, 49)
+            painter.fillPath(windows, glass)
+
+            painter.resetTransform()
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(self.rect(), Qt.AlignCenter, "CG")
+
+
+class WheelLoads(QWidget):
+    """Wheel loads at the cursor on a common scale for the full run."""
+
+    def __init__(self):
+        super().__init__()
+        grid = QGridLayout(self)
+        grid.setContentsMargins(6, 2, 6, 2)
+        grid.setVerticalSpacing(2)
+        grid.addWidget(QLabel("FRONT"), 0, 0, 1, 3, Qt.AlignCenter)
+        grid.addWidget(QLabel("REAR"), 3, 0, 1, 3, Qt.AlignCenter)
+        car = _CarOutline()
+        car.setToolTip("Center of gravity (schematic)")
+        car.setMinimumWidth(58)
+        car.setMaximumSize(car.sizeHint())
+        grid.addWidget(car, 1, 1, 2, 1)
+        self.labels = {}
+        self.bars = {}
+        for i, wheel in enumerate(_channels.WHEELS):
+            key = 'load_' + wheel.lower()
+            color = QColor(*_channelplot.COLORS[key]).name()
+            column = QVBoxLayout()
+            name = QLabel(f"<b>{wheel}</b>")
+            name.setAlignment(Qt.AlignCenter)
+            label = self.labels[key] = QLabel("--")
+            label.setAlignment(Qt.AlignCenter)
+            label.setMinimumWidth(label.fontMetrics().horizontalAdvance(
+                "UNLOADED"))
+            bar = self.bars[key] = QProgressBar()
+            bar.setTextVisible(False)
+            bar.setFixedHeight(9)
+            bar.setStyleSheet(
+                "QProgressBar { border: 0; background: palette(midlight); }"
+                "QProgressBar::chunk { background: " + color + "; }")
+            column.addStretch()
+            column.addWidget(name)
+            column.addWidget(label)
+            column.addWidget(bar)
+            column.addStretch()
+            grid.addLayout(column, 1 + i // 2, 2 * (i % 2))
+        for col in (0, 2):
+            grid.setColumnStretch(col, 1)
+
+    def set_scale(self, channels):
+        """Use newtons for the integer range of every bar."""
+        peak = max((np.max(c.values, initial=0, where=np.isfinite(c.values))
+                    for key, c in channels.items() if key in self.bars),
+                   default=0)
+        for bar in self.bars.values():
+            bar.setMaximum(max(1, round(1000 * peak)))
+
+    def show_load(self, key, value):
+        """Distinguish missing data from a wheel off the ground."""
+        label = self.labels[key]
+        missing = not np.isfinite(value)
+        unloaded = not missing and value <= 0
+        label.setText("--" if missing else "UNLOADED" if unloaded
+                      else f"{value:.2f} kN")
+        if unloaded != bool(label.styleSheet()):
+            label.setStyleSheet("background: rgba(220, 120, 30, 90);"
+                                if unloaded else "")
+        self.bars[key].setValue(0 if missing else max(0, round(value * 1000)))
+
+
 class Telemetry(QFrame):
     """Readouts at the cursor, in the same units as the plots."""
 
     def __init__(self):
         super().__init__()
         self.setObjectName("telemetry")
+        self.wheel_loads = WheelLoads()
         self.setStyleSheet(
             "QFrame#telemetry { background: palette(alternate-base); "
             "border-radius: 4px; }")
@@ -242,6 +361,8 @@ class Telemetry(QFrame):
     def show_time(self, time, channels):
         """Sample each channel on its own time axis."""
         if time is None or not channels:
+            for key in self.wheel_loads.labels:
+                self.wheel_loads.show_load(key, np.nan)
             self.hide()
             return
         self.values['time'].setText(f"Time <b>{time:.2f} s</b>")
@@ -255,6 +376,8 @@ class Telemetry(QFrame):
             if channel is not None and len(channel.time):
                 value = np.interp(time, channel.time, channel.values,
                                   left=np.nan, right=np.nan)
+            if load:
+                self.wheel_loads.show_load(key, value)
             if not np.isfinite(value):
                 label.setText(f"{name} --")
                 label.setStyleSheet("")
@@ -540,8 +663,9 @@ class VehicleTab(QWidget):
             Qt.ScrollBarAlwaysOff)
         self.replay_scroll.setMinimumHeight(
             _channelplot.PLOT_HEIGHT_MIN + 32)
-        body.addWidget(self.replay_scroll, 3)
-        body.addWidget(framed(self.grip_plot), 1)
+        body.addWidget(self.replay_scroll, 7)
+        body.addWidget(framed(self.grip_plot), 3)
+        body.addWidget(framed(self.telemetry.wheel_loads), 3)
         replay.addLayout(body, 1)
         #: The channels of the replay shown (``{}``: none), and its time
         #: and the part that plays, for a plot added later.
@@ -719,6 +843,8 @@ class VehicleTab(QWidget):
         self.mark_replay(out)
         deg = _channels.DEG
         self._replay_channels = _channels.replay_channels(out)
+        self.telemetry.wheel_loads.set_scale(self._replay_channels)
+        self.telemetry.show_time(self._replay_time[0], self._replay_channels)
         if not self.replay_panels:
             for title, keys in _channels.default_plots(out):
                 # A later log may lack the gyro channels of the first.
