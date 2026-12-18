@@ -130,16 +130,6 @@ class TestMultibodySolver:
         )
         assert mobile_body is not None
 
-    def test_joint_creation(self, multibody_solver):
-        """Test creating a joint"""
-        # Create bodies first
-        multibody_solver.create_ground(0)
-
-        # Create joint (API needs to be checked for exact parameters)
-        # Skipping detailed joint creation for now as API parameters need
-        # verification
-        pytest.skip("Joint creation API parameters need verification")
-
 
 @pytest.mark.requires_build
 @pytest.mark.integration
@@ -189,32 +179,9 @@ class TestDynamicsSystem:
         ground_pos = positions[0]
         assert ground_pos.tolist() == [0.0, 0.0, 0.0]
 
-
-@pytest.mark.requires_build
-@pytest.mark.slow
-class TestVisualization:
-    """Test visualization functionality"""
-
-    def test_visualization_creation(self, multibody_solver):
-        """Test creating a visualization object"""
-        try:
-            viz = multibody_solver.Visualization()
-            assert viz is not None
-        except Exception as e:
-            # Visualization might require display - this is OK for headless
-            # testing
-            pytest.skip(f"Visualization requires display: {e}")
-
-    def test_visualization_with_system(self, sample_multibody_system,
-                                       multibody_solver):
-        """Test visualization with a complete system"""
-        try:
-            multibody_solver.Visualization()
-            # This test is mainly to ensure the API exists
-            # Actual visualization testing would require a display
-            pytest.skip("Visualization testing skipped - requires display")
-        except Exception as e:
-            pytest.skip(f"Visualization requires display: {e}")
+    def test_jointed_system(self, sample_multibody_system):
+        assert sample_multibody_system.get_nbody() == 2
+        assert sample_multibody_system.get_njoint() == 1
 
 
 @pytest.mark.parametrize("dt", [0.001, 0.01, 0.1])

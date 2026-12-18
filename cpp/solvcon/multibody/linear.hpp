@@ -248,23 +248,6 @@ SimpleArray<double> pseudo_inverse(SimpleArray<double> const & a, double rel_tol
  */
 bool inverse(SimpleArray<double> const & a, SimpleArray<double> & out);
 
-/// Eigenvalues and right eigenvectors of a real square matrix.
-struct EigenDecomposition
-{
-    SimpleArray<double> wr; ///< Real parts of the eigenvalues.
-    SimpleArray<double> wi; ///< Imaginary parts of the eigenvalues.
-    /**
-     * n-by-n right eigenvectors in columns.  A real eigenvalue k has the
-     * eigenvector in column k.  A complex pair (k, k + 1) with wi(k) > 0 has
-     * the eigenvector of eigenvalue k in columns k (real part) and k + 1
-     * (imaginary part).
-     */
-    SimpleArray<double> vr;
-}; /* end struct EigenDecomposition */
-
-/// Eigenvalues and right eigenvectors of a real nonsymmetric square matrix.
-EigenDecomposition eigen_general(SimpleArray<double> const & a);
-
 } /* end namespace multibody */
 
 } /* end namespace solvcon */

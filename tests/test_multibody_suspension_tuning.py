@@ -6,9 +6,8 @@
 models, the anti-roll bar on a direct-acting corner, and the handling
 diagram of the full vehicle.
 
-* The readouts at any setup (spring, ride height, damper) are the engine:
-  the damped ride and wheel hop modes equal the modal analysis of the
-  quarter car at its static travel, which equals the ride height setting.
+* The damped ride and wheel hop readouts match the linear corner modes.
+  The static travel of the quarter car matches the ride height setting.
 * The coilover models keep the validated geometry of their parents
   (``macpherson_front``: Yang 2019 against ADAMS; ``five_link_rear``:
   Grzyb & Kowalski 2001).
@@ -26,7 +25,7 @@ import numpy as np
 import pytest
 
 from solvcon import multibody
-from solvcon.multibody.suspension import axle, kc, tuning, vehicle
+from solvcon.multibody.suspension import axle, kc, ride, tuning, vehicle
 from solvcon.multibody.suspension.metrics import rot
 from solvcon.multibody.suspension.model import CornerModel
 
@@ -120,21 +119,18 @@ def test_readouts_equal_the_engine_at_ride_height(stem, setup):
         - model.hp["wheel_center"][2]
     assert travel * 1e3 == pytest.approx(-setup.get("ride_height", 0.0),
                                          abs=1e-6)
-    modal = multibody.modal_analysis(s)
-    freq = np.asarray(modal.frequencies)
-    zeta = np.asarray(modal.damping_ratios)
-    order = np.argsort(freq)
+    modes = ride.LinearCorner(multibody, model, mass).modes()
     np.testing.assert_allclose([out["ride_mode"], out["hop_mode"]],
-                               freq[order], rtol=1e-3)
+                               [m[0] for m in modes], rtol=1e-3)
     np.testing.assert_allclose(
-        [out["ride_mode_damping"], out["hop_mode_damping"]], zeta[order],
-        rtol=1e-3)
+        [out["ride_mode_damping"], out["hop_mode_damping"]],
+        [m[1] for m in modes], rtol=1e-3)
     # The static alignment is the K&C curve at the static travel.
     sweep = kc.bump_sweep(multibody, model, [travel])
     assert out["camber"] == pytest.approx(sweep["camber"][0] * DEG,
                                           abs=1e-9)
     # Milliken's ride frequency (undamped, the corner bodies left out) is
-    # near the engine ride mode.
+    # near the linear corner ride mode.
     assert out["ride_frequency"] == pytest.approx(out["ride_mode"],
                                                   rel=0.06)
 

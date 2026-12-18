@@ -65,7 +65,7 @@ def slider(mbs, func, x0=0.3, dt=1e-2):
     return s, drv
 
 
-def two_link_arm(mbs, func_x):
+def two_link_arm(mbs, func_x, dt=1e-2):
     """Planar two-link arm (lengths 1, 1) whose tip is driven to (x, 0).
 
     Revolute joints about z at the origin and at the elbow. The tip has an
@@ -75,7 +75,7 @@ def two_link_arm(mbs, func_x):
     :return: (system, x driver)
     :rtype: tuple
     """
-    s = mbs.DynamicsSystem(1e-2)
+    s = mbs.DynamicsSystem(dt)
     g = mbs.create_ground(0)
     # Start at x = 1.2: elbow up, angles from geometry.
     x = 1.2
@@ -115,7 +115,9 @@ class TestAccelerationAnalysis:
             ax = np.asarray(s.get_body_accelerations())[1][0]
             assert ax == pytest.approx(f.eval(k * 1e-2)[2], abs=1e-9)
 
-    def test_driven_rotor_angular_acceleration_equals_c_ddot(self, mbs):
+    def test_driven_crank_angular_acceleration_matches_analytic(self, mbs):
+        # A unit crank about z whose tip y is driven: y = sin(theta), so
+        # theta'' = (C'' + sin(theta) theta'^2) / cos(theta).
         s = mbs.DynamicsSystem(1e-2)
         g = mbs.create_ground(0)
         b = mbs.create_mobilized_body_quat(1, Z, Z, Z, [1, 0, 0, 0], Z, Z,
@@ -123,27 +125,31 @@ class TestAccelerationAnalysis:
         s.Add(g)
         s.Add(b)
         s.Add(mbs.create_joint(1, Z, Z, Z, Z, AZ, AZ, g, b))
-        f = mbs.DriveFunction.sine(amplitude=1.0, omega=3.0)
-        s.Add(mbs.create_rotational_driver(body_i=g, body_j=b, axis_i=AZ,
-                                           axis_j=AZ, func=f))
+        f = mbs.DriveFunction.sine(amplitude=0.5, omega=3.0)
+        s.Add(mbs.create_absolute_driver(body=b, ground=g, point=AX,
+                                         direction=AY, func=f))
         s.init()
         for k in range(1, 100):
             s.solve()
-            alpha = np.asarray(s.get_body_angular_accelerations())[1]
-            np.testing.assert_allclose(alpha, [0, 0, f.eval(k * 1e-2)[2]],
-                                       atol=1e-9)
+            c, cd, cdd = f.eval(k * 1e-2)
+            theta = math.asin(c)
+            omega = cd / math.cos(theta)
+            alpha = (cdd + c * omega ** 2) / math.cos(theta)
+            np.testing.assert_allclose(
+                np.asarray(s.get_body_angular_accelerations())[1],
+                [0, 0, alpha], atol=1e-9)
 
-    def test_haug_slider_crank_acceleration_matches_fd_of_velocity(self, mbs):
-        from solvcon.multibody.models.haug import (
-            slider_crank_kinematics as haug)
-        s, *_ = haug.build_slider_crank(use_new_driver=True)
-        s.init()
+    def test_two_link_arm_acceleration_matches_fd_of_velocity(self, mbs):
         dt = 1e-4
+        f = mbs.DriveFunction.sine(amplitude=0.3, omega=2.0 * math.pi,
+                                   offset=1.2)
+        s, _ = two_link_arm(mbs, f, dt=dt)
+        s.init()
         vel, acc = [], []
         for _ in range(400):
             s.solve()
-            vel.append(np.array(s.get_body_velocities())[3])
-            acc.append(np.array(s.get_body_accelerations())[3])
+            vel.append(np.array(s.get_body_velocities())[2])
+            acc.append(np.array(s.get_body_accelerations())[2])
         vel = np.array(vel)
         acc = np.array(acc)
         fd = (vel[2:] - vel[:-2]) / (2 * dt)
@@ -180,25 +186,22 @@ class TestSweep:
         np.testing.assert_allclose(res["dr_ds"][:, 1, 0], 1.0, atol=1e-10)
         assert np.all(res["residual"] < 1e-10)
 
-    def test_sweep_sensitivity_matches_fd_on_haug_slider_crank(self, mbs):
-        from solvcon.multibody.models.haug import (
-            slider_crank_kinematics as haug)
-        theta0 = 2.0 * math.atan2(0.71, math.sqrt(1 - 0.71 ** 2))
-        s, *_ = haug.build_slider_crank(
-            use_new_driver=True,
-            crank_func=mbs.DriveFunction.parameter(theta0))
+    def test_sweep_sensitivity_matches_fd_on_two_link_arm(self, mbs):
+        s, drv = two_link_arm(mbs, mbs.DriveFunction.parameter(1.2))
         s.init()
-        drv = s.get_joints()[-1]
-        angles = theta0 + np.linspace(0, 2 * math.pi, 73)
-        res = result_arrays(s.sweep(drv, list(angles)))
+        xs = np.linspace(0.4, 1.6, 49)
+        res = result_arrays(s.sweep(drv, list(xs)))
         assert res["completed"]
-        x = res["positions"][:, 3, 0]
-        dxds = res["dr_ds"][:, 3, 0]
-        fd = np.gradient(x, angles)
-        # Central differences on a 5-degree grid: error ~ h^2 x''' / 6.
-        np.testing.assert_allclose(dxds[1:-1], fd[1:-1], atol=2e-4)
-        assert x.min() == pytest.approx(0.184952, abs=2e-5)
-        assert x.max() == pytest.approx(0.290160, abs=2e-5)
+        # The forearm center is at (0.75 x, 0.5 sqrt(1 - x^2 / 4)).
+        y = 0.5 * np.sqrt(1.0 - xs ** 2 / 4.0)
+        np.testing.assert_allclose(res["positions"][:, 2, 0], 0.75 * xs,
+                                   atol=1e-9)
+        np.testing.assert_allclose(res["positions"][:, 2, 1], y, atol=1e-9)
+        np.testing.assert_allclose(res["dr_ds"][:, 2, 0], 0.75, atol=1e-9)
+        fd = np.gradient(y, xs)
+        # Central differences on a 0.025 grid: error ~ h^2 y''' / 6.
+        np.testing.assert_allclose(res["dr_ds"][1:-1, 2, 1], fd[1:-1],
+                                   atol=2e-4)
 
     def test_sweep_stops_at_unreachable_value(self, mbs):
         s, drv = two_link_arm(mbs, mbs.DriveFunction.parameter(1.2))

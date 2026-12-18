@@ -7,8 +7,8 @@
 
 /**
  * @file
- * Helpers shared by the native dense kernels (QR with column pivoting, SVD,
- * nonsymmetric eigensolver): argument checks, scaled 2-norm, dot product,
+ * Helpers shared by QR with column pivoting and SVD:
+ * argument checks, scaled 2-norm, dot product,
  * and the right-hand-side staging. None of them calls a vendor LAPACK.
  *
  * @ingroup group_numerics

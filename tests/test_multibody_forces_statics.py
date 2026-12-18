@@ -14,7 +14,7 @@ Rules under test:
 * Joint reactions satisfy Newton-Euler for every body:
   m a = F_applied + sum of reaction forces.
 * The driver effort of a kinematically driven body equals the analytic
-  actuator torque.
+  actuator force.
 * Static equilibrium from Newton iteration equals the analytic result and
   the result of dynamic settling.
 """
@@ -238,24 +238,25 @@ def test_reactions_satisfy_newton_euler_for_tumbling_chain(mbs):
 
 # --------------------------------------------------- P2.4 inverse dynamics
 
-def test_driver_effort_equals_analytic_crank_torque(mbs):
-    m, rr, jc = 1.2, 0.3, 0.02
+def test_driver_effort_equals_analytic_slider_force(mbs):
+    m = 1.2
+    ay = [0.0, 1.0, 0.0]
     s = mbs.DynamicsSystem(1e-3)
     g = mbs.create_ground(0)
-    b = mbs.create_mobilized_body_quat(1, [rr, 0, 0], Z, Z, [1, 0, 0, 0], Z,
-                                       Z, m, [jc, jc, jc], [0, -G * m, 0], Z)
+    b = mbs.create_mobilized_body_quat(1, Z, Z, Z, [1, 0, 0, 0], Z, Z, m,
+                                       [0.02, 0.02, 0.02], [0, -G * m, 0], Z)
     s.Add(g)
     s.Add(b)
-    s.Add(mbs.create_joint(1, Z, [-rr, 0, 0], Z, Z, AZ, AZ, g, b))
-    f = mbs.DriveFunction.polynomial([0.0, 2.0, 1.5])  # theta = 2 t + 1.5 t^2
-    drv = mbs.create_rotational_driver(body_i=g, body_j=b, axis_i=AZ,
-                                       axis_j=AZ, func=f)
+    s.Add(mbs.create_joint(2, Z, Z, Z, Z, ay, ay, g, b))
+    f = mbs.DriveFunction.polynomial([0.0, 2.0, 1.5])  # y = 2 t + 1.5 t^2
+    drv = mbs.create_translational_driver(body_i=g, body_j=b, point_i=Z,
+                                          point_j=Z, axis_i=ay, func=f)
     s.Add(drv)
     s.init()
     for n in range(1, 501):
         s.solve()
-        th, _, thdd = f.eval(n * 1e-3)
-        expect = (jc + m * rr * rr) * thdd + m * G * rr * math.cos(th)
+        _, _, ydd = f.eval(n * 1e-3)
+        expect = m * (ydd + G)
         effort = reaction_arrays(s.get_joint_reactions())[1]["effort"]
         assert effort == pytest.approx(expect, abs=1e-8)
 

@@ -334,37 +334,6 @@ class TestThreads:
         assert longest[0] < 0.5 * lasted
 
 
-class TestDrivingConstraint:
-    """Tests for driving constraint (Type 3)."""
-
-    @pytest.mark.requires_build
-    def test_driving_constraint_creates_rotation(self, mbs_module):
-        mbs = mbs_module
-        s = mbs.DynamicsSystem(0.001)
-        g = mbs.create_ground(0)
-        s.Add(g)
-        Z = [0, 0, 0]
-        AZ = [0, 0, 1]
-        # Attach a body with an offset so rotation produces position change
-        b = mbs.create_mobilized_body(
-            1, [1, 0, 0], Z, Z, Z, Z, Z, 1.0, [1, 1, 1], Z, Z
-        )
-        s.Add(b)
-        s.Add(mbs.create_joint_driving(3, Z, Z, Z, Z, AZ, AZ, g, b, 5.0))
-        s.Assembly()
-        s.init()
-        # Sample angles at an intermediate step (before Euler wrap-around)
-        max_angle = 0.0
-        for i in range(500):
-            s.solve()
-            if i % 100 == 0:
-                angles = np.asarray(s.get_body_angles())
-                body_angles = angles[1]
-                max_angle = max(max_angle, max(abs(a) for a in body_angles))
-        assert max_angle > 1.0, \
-            f"Driving joint should produce rotation > 1 rad, max={max_angle}"
-
-
 class TestPhysicsPlausibility:
     """Tests verifying basic physics plausibility."""
 

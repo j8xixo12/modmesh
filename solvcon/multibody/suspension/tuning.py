@@ -27,8 +27,8 @@ A setup is a dict in the units of a setup sheet:
 motion ratio, the wheel rate, the ride rate (the wheel rate in series with
 the tire), the ride frequency of Milliken & Milliken (RCVD, 1995, Ch. 16),
 f = sqrt(K_ride / m_s) / (2 pi), the damped ride and wheel hop modes of
-the linear corner (equal to the engine modal analysis), the bump and
-rebound damping ratios c MR^2 / (2 sqrt(K_ride m_s)), the static
+the linear corner, the bump and rebound damping ratios
+c MR^2 / (2 sqrt(K_ride m_s)), the static
 alignment and roll center, and the travel left to the stops.
 """
 

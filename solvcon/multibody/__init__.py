@@ -8,15 +8,15 @@ and Dynamics of Mechanical Systems, Vol. I).
 
 The names and arguments follow the standalone ``multibody_solver`` extension
 module.  Numeric results (body states, sweep arrays, joint reactions,
-constraint evaluations, modal results) are ``SimpleArrayFloat64`` (integer
+constraint evaluations) are ``SimpleArrayFloat64`` (integer
 sweep arrays ``SimpleArrayInt32``); ``numpy.asarray`` reads them without a
 copy.  Lists and dicts of scalars stay Python objects.  Inputs take Python
 sequences and numpy arrays.
 
 The subpackages are imported on demand: ``suspension`` (suspension
 kinematics and vehicle models on the engine), ``tools`` (helpers around the
-engine), and ``models`` (Haug book examples, validation benchmarks, example
-mechanisms).
+engine), and ``models`` (Haug book vehicle examples, validation
+benchmarks).
 """
 
 try:
@@ -35,35 +35,23 @@ __all__ = [
     'Joint',
     'ForceElement',
     'RotationalSDA',
-    'GearCoupler',
     'PythonForce',
     'TireForce',
     'MagicFormulaTire',
     'Bushing',
-    'CamProfile',
     'DriveFunction',
     'DynamicsSystem',
-    'ModalResult',
     'vec_to_list',
     'list_to_vec',
     'create_ground',
     'create_mobilized_body',
     'create_mobilized_body_quat',
     'create_joint',
-    'create_joint_driving',
     'create_joint_distance',
     'create_absolute_driver',
-    'create_distance_driver',
     'create_translational_driver',
-    'create_rotational_driver',
-    'create_screw_joint',
     'create_revolute_spherical_joint',
-    'create_revolute_revolute_joint',
-    'create_revolute_translational_joint',
     'create_strut_joint',
-    'create_gear_coupler',
-    'create_point_follower',
-    'create_flat_follower',
     'create_spring_damper',
     'create_bushing',
     'create_tire',
@@ -78,7 +66,6 @@ __all__ = [
     'set_tire_longitudinal',
     'get_length_stop_state',
     'get_curve_damper_state',
-    'modal_analysis',
 ]
 
 HAS_MULTIBODY = _impl.HAS_MULTIBODY

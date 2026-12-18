@@ -294,20 +294,4 @@ def test_python_force_torsional_oscillator(mbs):
                                                  abs=1e-9)
 
 
-def test_python_force_works_inside_modal_analysis(mbs):
-    # modal_analysis releases the GIL; the callback must acquire it.
-    s = mbs.DynamicsSystem(1e-3)
-    g = mbs.create_ground(0)
-    b = mbs.create_mobilized_body_quat(1, Z, Z, Z, [1, 0, 0, 0], Z, Z, 2.0,
-                                       [0.1, 0.1, 0.1], Z, Z)
-    s.Add(g)
-    s.Add(b)
-    s.Add(mbs.create_joint(2, Z, Z, Z, Z, [1, 0, 0], [1, 0, 0], g, b))
-    s.Add(mbs.create_python_force(
-        g, b, lambda t, si, sj: (Z, Z, [-800.0 * sj["r"][0], 0, 0], Z)))
-    s.init()
-    f = [x for x in np.asarray(mbs.modal_analysis(s).frequencies) if x > 1e-6]
-    assert f[0] == pytest.approx(math.sqrt(800.0 / 2.0) / (2 * math.pi),
-                                 rel=1e-6)
-
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

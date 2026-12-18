@@ -12,8 +12,8 @@ Rules under test:
   virtual-work value 2 k MR^2 + k_bar (d theta_bar / ds)^2 at design.
 * Quarter car: the static equilibrium keeps the suspension at design, and
   the tire deflection is W / k_t.
-* Ride and wheel hop frequencies from modal analysis equal the exact linear
-  quarter car built from K&C sensitivities (suspension.vehicle), and are
+* Ride and wheel hop frequencies of the linear quarter car built from
+  K&C sensitivities (suspension.vehicle) are
   within 0.5 % of the classic 2-DOF model.
 * Road input: the steady-state sprung mass amplitude equals the 2-DOF
   frequency response.
@@ -108,20 +108,16 @@ def test_ride_and_wheel_hop_match_two_dof_model(mbs, model):
     ms = 200.0
     s, hd = vehicle.quarter_car(mbs, m, ms)
     assert s.find_equilibrium(tol=1e-9)["converged"]
-    modes = mbs.modal_analysis(s)
-    f_sim = sorted(f for f in np.asarray(modes.frequencies) if f > 1e-3)
     kw = kc.bump_sweep(mbs, hd["model"], [-1e-4, 0.0, 1e-4])["wheel_rate"][1]
     w_tire = (ms + m.upright_mass + m.rocker_mass + m.rack_mass) * 9.81
     lin = vehicle.linear_quarter_car(mbs, m, ms, kw, m.tire_k,
                                      tire_load=w_tire)
     f_ref = vehicle.frequencies(lin["M"], lin["K"])
-    assert len(f_sim) == 2, f_sim
-    # Linearization at the same pose; wheel rate from a +/- 0.1 mm difference.
-    np.testing.assert_allclose(f_sim, f_ref, rtol=1e-5)
+    assert len(f_ref) == 2, f_ref
     # The classic 2-DOF model is a close but not exact approximation here.
     mu = vehicle.effective_unsprung_mass(mbs, m)
     f_classic = vehicle.two_dof_frequencies(ms, mu, kw, m.tire_k)
-    np.testing.assert_allclose(f_sim, f_classic, rtol=5e-3)
+    np.testing.assert_allclose(f_ref, f_classic, rtol=5e-3)
 
 
 def test_road_input_steady_state_matches_frequency_response(mbs, model):

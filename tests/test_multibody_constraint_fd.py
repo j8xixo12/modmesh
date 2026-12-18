@@ -130,38 +130,20 @@ def make_joint(mbs, kind, g, b1, b2):
     """
     sine = mbs.DriveFunction.sine(amplitude=0.3, omega=2.0, phase=0.4,
                                   offset=0.6)
-    if kind in (0, 1, 2, 4, 5, 7):
+    if kind in (0, 1, 2):
         return mbs.create_joint(kind, PI, PJ, Z, Z, AI, AJ, b1, b2)
-    if kind == 3:
-        return mbs.create_joint_driving(3, Z, Z, Z, Z, AI, AJ, g, b1, 1.5)
     if kind == 6:
         return mbs.create_joint_distance(6, PI, PJ, Z, Z, AI, AJ, b1, b2, 0.7)
     if kind == 8:
         return mbs.create_absolute_driver(body=b1, ground=g, point=PI,
                                           direction=AI, func=sine)
-    if kind == 9:
-        return mbs.create_distance_driver(body_i=b1, body_j=b2, point_i=PI,
-                                          point_j=PJ, func=sine)
     if kind == 10:
         return mbs.create_translational_driver(body_i=b1, body_j=b2,
                                                point_i=PI, point_j=PJ,
                                                axis_i=AI, func=sine)
-    if kind == 11:
-        return mbs.create_rotational_driver(body_i=b1, body_j=b2, axis_i=AI,
-                                            axis_j=AJ, func=sine)
-    if kind == 12:
-        return mbs.create_screw_joint(b1, b2, PI, PJ, AI, AJ, pitch=0.05)
     if kind == 13:
         return mbs.create_revolute_spherical_joint(b1, b2, PI, PJ, AI,
                                                    distance=0.7)
-    if kind in (14, 15):
-        return mbs.create_revolute_revolute_joint(b1, b2, PI, PJ, AI, AJ,
-                                                  orthogonal=(kind == 15),
-                                                  distance=0.7)
-    if kind == 16:
-        f_j = np.cross(AJ, [1.0, 0.0, 0.0])
-        return mbs.create_revolute_translational_joint(b1, b2, PI, PJ, AI, AJ,
-                                                       list(unit(f_j)))
     if kind == 17:
         return mbs.create_strut_joint(b1, b2, PI, PJ, AI)
     raise ValueError(kind)
@@ -208,7 +190,7 @@ class Harness:
         return out
 
 
-ALL_KINDS = list(range(18))
+ALL_KINDS = [0, 1, 2, 6, 8, 10, 13, 17]
 JOINT_ROWS = slice(7, -2)  # skip 7 ground rows and 2 normalization rows
 
 

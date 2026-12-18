@@ -168,20 +168,6 @@ class TestAbsoluteDriver:
         np.testing.assert_allclose(r[:, 4:6], 0.0, atol=1e-10)
 
 
-class TestDistanceDriver:
-
-    def test_slider_follows_distance_driver(self, mbs):
-        dt = 1e-2
-        s, g, b = build_slider(mbs, x0=0.5, dt=dt)
-        f = mbs.DriveFunction.sine(amplitude=0.1, omega=3.0, offset=0.5)
-        s.Add(mbs.create_distance_driver(body_i=g, body_j=b, point_i=Z,
-                                         point_j=Z, func=f))
-        r = run_kinematic(s, 300, dt)
-        expect = np.array([f.eval(t) for t in r[:, 0]])
-        np.testing.assert_allclose(r[:, 1], expect[:, 0], atol=1e-10)
-        np.testing.assert_allclose(r[:, 2], expect[:, 1], atol=1e-9)
-
-
 class TestTranslationalDriver:
 
     def test_slider_follows_translational_driver(self, mbs):
@@ -197,61 +183,10 @@ class TestTranslationalDriver:
         np.testing.assert_allclose(r[:, 2], expect[:, 1], atol=1e-9)
 
 
-def build_rotor(mbs, dt):
-    """Build a body on a revolute joint about global z at the origin.
-
-    :return: (system, ground, rotor)
-    :rtype: tuple
-    """
-    s = mbs.DynamicsSystem(dt)
-    g = mbs.create_ground(0)
-    s.Add(g)
-    b = mbs.create_mobilized_body_quat(1, Z, Z, Z, [1, 0, 0, 0], Z, Z,
-                                       1.0, [0.1, 0.1, 0.1], Z, Z)
-    s.Add(b)
-    s.Add(mbs.create_joint(1, Z, Z, Z, Z, AZ, AZ, g, b))
-    return s, g, b
-
-
-def unwrap_z_angle(quats):
-    """Return the continuous rotation angle about z from quaternions.
-
-    :param quats: quaternions [e0, e1, e2, e3] of a body that rotates
-        about z only
-    :type quats: numpy.ndarray
-    :return: unwrapped angles in radians
-    :rtype: numpy.ndarray
-    """
-    return np.unwrap(2.0 * np.arctan2(quats[:, 3], quats[:, 0]))
-
-
-class TestRotationalDriver:
-
-    def test_rotor_follows_driver_over_many_revolutions(self, mbs):
-        dt = 1e-2
-        s, g, b = build_rotor(mbs, dt)
-        f = mbs.DriveFunction.polynomial([0.5, 3.0, 0.5])
-        s.Add(mbs.create_rotational_driver(body_i=g, body_j=b, axis_i=AZ,
-                                           axis_j=AZ, func=f))
-        s.init()
-        times, quats, wz = [], [], []
-        for k in range(501):  # t up to 5 s: about 4.5 revolutions
-            if k > 0:
-                s.solve()
-            times.append(k * dt)
-            quats.append(np.asarray(s.get_body_quaternions())[1])
-            wz.append(np.asarray(s.get_body_angular_velocities())[1][2])
-        expect = np.array([f.eval(t) for t in times])
-        theta = unwrap_z_angle(np.array(quats))
-        np.testing.assert_allclose(theta, expect[:, 0], atol=1e-9)
-        np.testing.assert_allclose(wz, expect[:, 1], atol=1e-9)
-        assert expect[-1, 0] > 8 * math.pi
-
-
 class TestDriversInDynamics:
     """Driven body plus a free pendulum: the driver row must stay exact."""
 
-    def _build(self, mbs, driver_kind, dt):
+    def _build(self, mbs, dt):
         s = mbs.DynamicsSystem(dt)
         g = mbs.create_ground(0)
         s.Add(g)
@@ -265,64 +200,26 @@ class TestDriversInDynamics:
                                             [0, -9.81, 0], Z)
         s.Add(b2)
         s.Add(mbs.create_joint(1, Z, [-0.5, 0.5, 0], Z, Z, AZ, AZ, b1, b2))
-        if driver_kind == "rotational":
-            s.Add(mbs.create_joint(1, Z, Z, Z, Z, AZ, AZ, g, b1))
-            f = mbs.DriveFunction.polynomial([0.0, 1.0, 2.0])
-            s.Add(mbs.create_rotational_driver(body_i=g, body_j=b1,
-                                               axis_i=AZ, axis_j=AZ, func=f))
-        else:
-            s.Add(mbs.create_joint(2, Z, Z, Z, Z, AX, AX, g, b1))
-            f = mbs.DriveFunction.sine(amplitude=0.2, omega=4.0)
-            s.Add(mbs.create_translational_driver(body_i=g, body_j=b1,
-                                                  point_i=Z, point_j=Z,
-                                                  axis_i=AX, func=f))
+        s.Add(mbs.create_joint(2, Z, Z, Z, Z, AX, AX, g, b1))
+        f = mbs.DriveFunction.sine(amplitude=0.2, omega=4.0)
+        s.Add(mbs.create_translational_driver(body_i=g, body_j=b1,
+                                              point_i=Z, point_j=Z,
+                                              axis_i=AX, func=f))
         return s, f
 
-    @pytest.mark.parametrize("driver_kind", ["rotational", "translational"])
-    def test_driver_constraint_holds_during_rk4(self, mbs, driver_kind):
+    def test_driver_constraint_holds_during_rk4(self, mbs):
         dt = 1e-3
-        s, f = self._build(mbs, driver_kind, dt)
+        s, f = self._build(mbs, dt)
         s.init()
-        worst = 0.0
-        quats = [np.asarray(s.get_body_quaternions())[1]]
         xs = [np.asarray(s.get_body_positions())[1][0]]
         for _ in range(2000):
             s.solve()
-            quats.append(np.asarray(s.get_body_quaternions())[1])
             xs.append(np.asarray(s.get_body_positions())[1][0])
         times = np.arange(len(xs)) * dt
         expect = np.array([f.eval(t)[0] for t in times])
-        if driver_kind == "rotational":
-            actual = unwrap_z_angle(np.array(quats))
-        else:
-            actual = np.array(xs)
-        worst = np.max(np.abs(actual - expect))
+        worst = np.max(np.abs(np.array(xs) - expect))
         # A missing or wrong C'' term in gamma gives an error near
         # C''/beta^2 ~ 1e-2. Correct gamma leaves only RK4 error.
         assert worst < 1e-7
-
-
-class TestHaugSliderCrankWithRotationalDriver:
-    """XM: Haug 10.2 with the new driver equals the legacy type-3 driver."""
-
-    def _build(self, mbs, use_new_driver):
-        from solvcon.multibody.models.haug import (
-            slider_crank_kinematics as haug)
-
-        s, g, crank, rod, slider, dt = haug.build_slider_crank(
-            use_new_driver=use_new_driver)
-        return s
-
-    def test_slider_history_matches_legacy_driver(self, mbs):
-        hist = []
-        for use_new in (False, True):
-            s = self._build(mbs, use_new)
-            s.init()
-            xs = []
-            for _ in range(2000):
-                s.solve()
-                xs.append(np.asarray(s.get_body_positions())[3][0])
-            hist.append(np.array(xs))
-        np.testing.assert_allclose(hist[1], hist[0], atol=1e-9)
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

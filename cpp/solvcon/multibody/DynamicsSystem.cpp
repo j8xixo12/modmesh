@@ -172,23 +172,6 @@ ConstraintEval DynamicsSystem::assemble_constraints() const
         row += jnc;
     }
 
-    for (auto const & gc : m_couplers)
-    {
-        gc->update();
-        ev.c[row] = gc->constraint();
-        ev.gamma[row] = gc->gamma();
-        for (ssize_t k = 0; k < static_cast<ssize_t>(gc->bodies().size()); ++k)
-        {
-            ssize_t const col = static_cast<ssize_t>(gc->bodies()[k]) * 7;
-            for (ssize_t c = 0; c < 7; ++c)
-            {
-                ev.cq(row, col + c) += gc->jacobian()(k, c);
-                ev.cq_pos(row, col + c) += gc->position_jacobian()(k, c);
-            }
-        }
-        ++row;
-    }
-
     for (ssize_t i = 1; i < static_cast<ssize_t>(nbody()); ++i)
     {
         Quaternion const & p = m_bodies[i]->quaternion();
@@ -320,14 +303,6 @@ void DynamicsSystem::owner_of_row(uint32_t row, int32_t & joint, int32_t & local
         }
         r += jnc;
     }
-    if (row < r + m_couplers.size())
-    {
-        // Gear coupler k is reported as joint njoint + k.
-        joint = static_cast<int32_t>(njoint() + (row - r));
-        local_row = 0;
-        return;
-    }
-    r += static_cast<uint32_t>(m_couplers.size());
     // The normalization row of body local_row + 1.
     local_row = static_cast<int32_t>(row - r);
 }
@@ -726,14 +701,14 @@ void DynamicsSystem::build_system(bool stabilize)
 }
 
 // Forward positioning for tree topologies.  Only the point-coincidence joints
-// (spherical, revolute, universal) place body j; other joints and drivers do
+// (spherical, revolute) place body j; other joints and drivers do
 // not define a coincident point.  Velocities are left to init().
 void DynamicsSystem::assemble()
 {
     for (auto const & jt : m_joints)
     {
         uint32_t const type = jt->type();
-        if (type != 0 && type != 1 && type != 4)
+        if (type != 0 && type != 1)
         {
             continue;
         }
@@ -936,13 +911,7 @@ void DynamicsSystem::solve_dynamic()
     switch (m_integrator)
     {
     case IntegratorKind::RK4: step_rk4(); break;
-    case IntegratorKind::ABM4: step_abm4(); break;
-    case IntegratorKind::Partition: step_partition(); break;
-    case IntegratorKind::Hybrid: step_hybrid(); break;
-    case IntegratorKind::Newmark: step_newmark(); break;
-    case IntegratorKind::Houbolt: step_houbolt(); break;
     case IntegratorKind::RK45: step_rk45(); break;
-    case IntegratorKind::HHT: newmark_substeps(m_dt, 0, m_hht_alpha); break;
     }
     after_step();
 }
@@ -1022,13 +991,12 @@ SimpleArray<double> DynamicsSystem::body_angular_accelerations() const { return 
 
 uint32_t DynamicsSystem::total_nconstraints() const
 {
-    // The ground rows, the joint rows, the coupler rows, and the normalization rows.
+    // The ground rows, the joint rows, and the normalization rows.
     uint32_t total_nc = 7;
     for (auto const & jt : m_joints)
     {
         total_nc += jt->nconstraints();
     }
-    total_nc += static_cast<uint32_t>(m_couplers.size());
     total_nc += nbody() - 1;
     return total_nc;
 }
@@ -1075,8 +1043,7 @@ std::vector<JointReaction> DynamicsSystem::joint_reactions() const
         r.torque_j = load(jt->jacobian_omega_j(), r.lambda) - cross(jt->arm_j(), r.force_j);
         if (jt->is_driver())
         {
-            // Phi = g(q) - C: the actuator effort along g is -lambda; the distance
-            // driver scales by C.
+            // Phi = g(q) - C: the actuator effort along g is -lambda.
             r.is_driver = true;
             r.effort = r.lambda[0] * jt->drive_sensitivity();
         }

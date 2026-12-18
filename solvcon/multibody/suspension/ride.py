@@ -2,32 +2,7 @@
 # BSD 3-Clause License, see COPYING
 
 
-"""Ride comfort and road holding on random roads.
-
-Road roughness (ISO 8608:1995).  A road class is the displacement PSD
-coefficient G_d(n0) at the reference spatial frequency n0 = 0.1 cycles/m;
-the one-sided PSD is G_d(n) = G_d(n0) (n / n0)^-w with w = 2.  The class
-values are the geometric means of the class ranges (A 16, B 64, C 256, D
-1024, E 4096, F 16384, G 65536, H 262144, in 1e-6 m^3).  The standard also
-states them in angular spatial frequency at Omega0 = 1 rad/m, G_d(Omega) =
-G_d(n) / (2 pi): A 1, B 4, C 16, ... (some papers quote these as G_d(n0)).
-A profile is a sum of cosines with random phases, z(x) = sum_i a_i cos(2 pi
-n_i x + phi_i), a_i = sqrt(2 G_d(n_i) dn), whose variance is the integral of
-G_d.  Some papers use a_i = sqrt(G_d(n_i) dn) (half the variance); the
-``convention='half'`` option reproduces them.
-
-Human response (ISO 2631-1:1997, Annex A).  The frequency weighting is
-H = H_h H_l H_t H_s: the band limits (second-order Butterworth high pass at
-f1 and low pass at f2), the acceleration-velocity transition H_t = (1 +
-s/w3) / (1 + s/(Q4 w4) + (s/w4)^2), and the upward step H_s = (s^2 +
-s w5/Q5 + w5^2) / (s^2 + s w6/Q6 + w6^2) (the form of the erratum of Rimell
-and Mansfield, Ind. Health 48, 2010).  Wk (vertical): f1 0.4, f2 100, f3 =
-f4 12.5 Hz, Q4 0.63, f5 2.37 Hz, Q5 0.91, f6 3.35 Hz, Q6 0.91.  Wd
-(horizontal): f1 0.4, f2 100, f3 = f4 2 Hz, Q4 0.63, no upward step.  The
-weighted RMS acceleration a_w reads on the comfort scale of Annex C (the
-ranges overlap): < 0.315 m/s^2 not uncomfortable, 0.315-0.63 a little
-uncomfortable, 0.5-1 fairly uncomfortable, 0.8-1.6 uncomfortable, 1.25-2.5
-very uncomfortable, > 2 extremely uncomfortable.
+"""Quarter-car ride and road holding.
 
 Road holding is the standard deviation of the tire load over the static
 load, R = sigma_F / F_static; R below about 0.3 keeps the tire on the road
@@ -43,176 +18,11 @@ from . import road as road_mod
 from . import vehicle
 
 __all__ = [  # noqa: F822
-    'COMFORT_SCALE',
-    'ISO_8608_CLASSES',
     'LinearCorner',
     'TwoDofQuarterCar',
-    'WEIGHTINGS',
-    'comfort_reaction',
     'point_road_input',
-    'random_profile',
-    'road_psd',
-    'road_psd_angular',
     'simulate',
-    'weighted_rms',
-    'weighting',
 ]
-
-#: ISO 8608 road classes: G_d(n0) (m^3), the geometric mean of the class.
-ISO_8608_CLASSES = {
-    'A': 16e-6, 'B': 64e-6, 'C': 256e-6, 'D': 1024e-6, 'E': 4096e-6,
-    'F': 16384e-6, 'G': 65536e-6, 'H': 262144e-6,
-}
-#: The reference spatial frequency (cycles/m) and the waviness.
-N0 = 0.1
-WAVINESS = 2.0
-#: The spatial frequency band of ISO 8608 (cycles/m).
-N_BAND = (0.011, 2.83)
-
-#: ISO 2631-1 Annex A weighting parameters (Hz and quality factors).
-WEIGHTINGS = {
-    'k': {'f1': 0.4, 'f2': 100.0, 'f3': 12.5, 'f4': 12.5, 'q4': 0.63,
-          'f5': 2.37, 'q5': 0.91, 'f6': 3.35, 'q6': 0.91},
-    'd': {'f1': 0.4, 'f2': 100.0, 'f3': 2.0, 'f4': 2.0, 'q4': 0.63,
-          'f5': None, 'q5': None, 'f6': None, 'q6': None},
-}
-
-#: ISO 2631-1 Annex C comfort reactions: (low, high, label) in m/s^2.
-COMFORT_SCALE = (
-    (0.0, 0.315, "not uncomfortable"),
-    (0.315, 0.63, "a little uncomfortable"),
-    (0.5, 1.0, "fairly uncomfortable"),
-    (0.8, 1.6, "uncomfortable"),
-    (1.25, 2.5, "very uncomfortable"),
-    (2.0, math.inf, "extremely uncomfortable"),
-)
-
-
-def _class_value(road_class):
-    if isinstance(road_class, str):
-        try:
-            return ISO_8608_CLASSES[road_class.upper()]
-        except KeyError:
-            raise ValueError(f"unknown ISO 8608 road class {road_class!r} "
-                             "(A to H)") from None
-    value = float(road_class)
-    if value <= 0.0:
-        raise ValueError("G_d(n0) must be positive")
-    return value
-
-
-def road_psd(n, road_class='C'):
-    """The one-sided displacement PSD G_d(n) (m^3) of an ISO 8608 road.
-
-    :param n: spatial frequency (cycles/m), positive
-    :param road_class: a class letter, or G_d(n0) in m^3
-    """
-    n = np.asarray(n, dtype='float64')
-    return _class_value(road_class) * (n / N0) ** -WAVINESS
-
-
-def road_psd_angular(omega, road_class='C'):
-    """G_d(Omega) (m^3) in angular spatial frequency (rad/m):
-    G_d(n) / (2 pi) at n = Omega / (2 pi)."""
-    omega = np.asarray(omega, dtype='float64')
-    return road_psd(omega / (2.0 * math.pi), road_class) / (2.0 * math.pi)
-
-
-def random_profile(road_class, length, seed=0, band=N_BAND, count=2000,
-                   dx=0.01, convention='iso'):
-    """A random road profile of an ISO 8608 class (harmonic superposition).
-
-    :param road_class: a class letter, or G_d(n0) in m^3
-    :param length: profile length (m)
-    :param seed: random phase seed
-    :param band: (n_min, n_max) spatial frequency band (cycles/m)
-    :param count: number of harmonics, at the band midpoints
-    :param dx: sample spacing (m)
-    :param convention: ``iso`` (a_i = sqrt(2 G_d dn), the variance of the
-        PSD) or ``half`` (a_i = sqrt(G_d dn), the convention of some papers)
-    :return: the profile, starting at x = 0
-    :rtype: suspension.road.RoadProfile
-    """
-    if length <= 0.0 or dx <= 0.0:
-        raise ValueError("the length and the spacing must be positive")
-    if convention not in ('iso', 'half'):
-        raise ValueError("convention is 'iso' or 'half'")
-    n_lo, n_hi = float(band[0]), float(band[1])
-    if not 0.0 < n_lo < n_hi:
-        raise ValueError("the band needs 0 < n_min < n_max")
-    dn = (n_hi - n_lo) / count
-    n = n_lo + dn * (np.arange(count) + 0.5)
-    factor = 2.0 if 'iso' == convention else 1.0
-    amp = np.sqrt(factor * road_psd(n, road_class) * dn)
-    phase = np.random.default_rng(seed).uniform(0.0, 2.0 * math.pi, count)
-    x = np.arange(0.0, length + 0.5 * dx, dx)
-    z = np.zeros_like(x)
-    # Chunks keep the cosine table small.
-    for lo in range(0, count, 64):
-        hi = min(lo + 64, count)
-        z += amp[lo:hi] @ np.cos(2.0 * math.pi * np.outer(n[lo:hi], x)
-                                 + phase[lo:hi, None])
-    name = (f"ISO 8608 class {road_class}" if isinstance(road_class, str)
-            else f"G_d(n0) {road_class:g} m^3")
-    return road_mod.RoadProfile(f"{name}, {length:g} m", x, z)
-
-
-def weighting(f, kind='k'):
-    """The complex ISO 2631-1 frequency weighting at frequencies ``f``
-    (Hz)."""
-    try:
-        p = WEIGHTINGS[kind]
-    except KeyError:
-        raise ValueError(f"unknown weighting {kind!r} ('k' or 'd')") \
-            from None
-    s = 2j * math.pi * np.asarray(f, dtype='float64')
-    w1, w2, w3, w4 = (2.0 * math.pi * p[key] for key in
-                      ('f1', 'f2', 'f3', 'f4'))
-    q = 1.0 / math.sqrt(2.0)
-    out = s ** 2 / (s ** 2 + w1 * s / q + w1 ** 2)
-    out = out * w2 ** 2 / (s ** 2 + w2 * s / q + w2 ** 2)
-    out = out * (1.0 + s / w3) / (1.0 + s / (p['q4'] * w4) + (s / w4) ** 2)
-    if p['f5'] is not None:
-        w5, w6 = 2.0 * math.pi * p['f5'], 2.0 * math.pi * p['f6']
-        out = out * ((s ** 2 + w5 * s / p['q5'] + w5 ** 2)
-                     / (s ** 2 + w6 * s / p['q6'] + w6 ** 2))
-    return out
-
-
-def weighted_rms(times, signal, kind='k', settle=0.0):
-    """The RMS of a uniformly sampled acceleration after the ISO 2631-1
-    weighting (applied in the frequency domain), and the unweighted RMS.
-
-    :param settle: time (s) dropped at the start (the weighting is applied
-        to the whole record first)
-    :return: (weighted RMS, unweighted RMS) of the signal after ``settle``
-    """
-    t = np.asarray(times, dtype='float64')
-    a = np.asarray(signal, dtype='float64')
-    if t.size < 8 or t.size != a.size:
-        raise ValueError("weighted_rms needs matching samples, 8 or more")
-    dt = (t[-1] - t[0]) / (t.size - 1)
-    if np.max(np.abs(np.diff(t) - dt)) > 1e-6 * dt:
-        raise ValueError("weighted_rms needs uniform samples")
-    keep = t >= t[0] + settle
-    a = a - np.mean(a[keep])
-    spec = np.fft.rfft(a)
-    freq = np.fft.rfftfreq(a.size, dt)
-    filtered = np.fft.irfft(spec * weighting(freq, kind), a.size)
-    return (float(np.sqrt(np.mean(filtered[keep] ** 2))),
-            float(np.sqrt(np.mean(a[keep] ** 2))))
-
-
-def comfort_reaction(a_w):
-    """The ISO 2631-1 comfort reactions whose range holds ``a_w`` (m/s^2),
-    joined with ' to ' where the ranges overlap."""
-    labels = [label for lo, hi, label in COMFORT_SCALE if lo <= a_w < hi]
-    return " to ".join(labels)
-
-
-def _frequency_grid(speed, band, count):
-    lo, hi = band[0] * speed, band[1] * speed
-    return np.geomspace(lo, hi, count)
 
 
 class _LinearRide(object):
@@ -242,36 +52,6 @@ class _LinearRide(object):
             out['tire_force'].append(road * (1.0 - self.b @ q))
             out['travel'].append(q[1])
         return {key: np.array(val) for key, val in out.items()}
-
-    def random_response(self, road_class, speed, band=N_BAND, count=4000,
-                        convention='iso'):
-        """Standard deviations on a random road at ``speed`` (m/s).
-
-        The temporal road PSD is G(f) = G_d(f / v) / v over the spatial
-        band; ``convention='half'`` halves it (see :func:`random_profile`).
-
-        :return: dict with ``body_acc`` and ``body_acc_w`` (Wk weighted)
-            in m/s^2, ``tire_force`` (N), ``tire_load_ratio`` (sigma_F over
-            the static load), and ``travel`` (m)
-        """
-        if speed <= 0.0:
-            raise ValueError("the speed must be positive")
-        f = _frequency_grid(speed, band, count)
-        g = road_psd(f / speed, road_class) / speed
-        if 'half' == convention:
-            g = 0.5 * g
-        h = self.response(f)
-
-        def sigma(x):
-            return float(math.sqrt(np.trapezoid(np.abs(x) ** 2 * g, f)))
-
-        out = {'body_acc': sigma(h['body_acc']),
-               'body_acc_w': sigma(h['body_acc'] * weighting(f, 'k')),
-               'tire_force': sigma(h['tire_force']),
-               'travel': sigma(h['travel'])}
-        out['tire_load_ratio'] = out['tire_force'] / self.static_load
-        out['comfort'] = comfort_reaction(out['body_acc_w'])
-        return out
 
 
 class TwoDofQuarterCar(_LinearRide):
@@ -331,9 +111,9 @@ def simulate(mbs, model, sprung_mass, road_input, dt=1e-3, settle=1.0,
     :param settle: time (s) dropped at the start of the statistics
     :return: dict with the sampled ``time`` (s), ``body_acc`` (m/s^2),
         ``tire_force`` (N), ``travel`` (m, + bump), ``road`` (m), and the
-        statistics after ``settle``: ``body_acc_rms``, ``body_acc_w``
-        (Wk), ``tire_force_std``, ``tire_load_ratio``, ``travel_std``,
-        ``airborne`` (s), and ``comfort``; ``poses`` (``{body: (position,
+        statistics after ``settle``: ``body_acc_rms``, ``tire_force_std``,
+        ``tire_load_ratio``, ``travel_std``, and ``airborne`` (s);
+        ``poses`` (``{body: (position,
         quaternion)}`` with the ``road`` plane) every ``pose_dt`` seconds
         at ``pose_times``
     """
@@ -367,15 +147,14 @@ def simulate(mbs, model, sprung_mass, road_input, dt=1e-3, settle=1.0,
         rec['road'].append(road_input.at(t)[0])
     out = {key: np.array(val) for key, val in rec.items()}
     keep = out['time'] >= settle
-    a_w, a_rms = weighted_rms(out['time'], out['body_acc'], 'k', settle)
+    acc = out['body_acc'][out['time'] >= out['time'][0] + settle]
     force = out['tire_force'][keep]
     out.update({
-        'body_acc_rms': a_rms, 'body_acc_w': a_w,
+        'body_acc_rms': float(np.std(acc)),
         'tire_force_std': float(np.std(force)),
         'tire_load_ratio': float(np.std(force) / h['weight']),
         'travel_std': float(np.std(out['travel'][keep])),
         'airborne': float(dt * np.count_nonzero(force <= 0.0)),
-        'comfort': comfort_reaction(a_w),
         'static_load': float(h['weight'])})
     out['poses'] = poses
     out['pose_times'] = np.array(pose_times)

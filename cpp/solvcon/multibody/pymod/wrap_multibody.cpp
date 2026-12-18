@@ -209,39 +209,6 @@ class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapBushing
 
 }; /* end class WrapBushing */
 
-class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapCamProfile
-    : public WrapBase<WrapCamProfile, mb::CamProfile>
-{
-
-    using base_type = WrapBase<WrapCamProfile, mb::CamProfile>;
-    using wrapped_type = typename base_type::wrapped_type;
-    friend base_type;
-
-    WrapCamProfile(py::module & mod, char const * pyname, char const * pydoc)
-        : base_type(mod, pyname, pydoc)
-    {
-        (*this)
-            .def(py::init<double, std::vector<double>, std::vector<double>>(), py::arg("a0"), py::arg("a") = std::vector<double>(), py::arg("b") = std::vector<double>(), "R(phi) = a0 + sum_k a_k cos(k phi) + b_k sin(k phi)")
-            //
-            ;
-
-        (*this)
-            .def_static("fit", &wrapped_type::fit, py::arg("phi"), py::arg("r"), py::arg("n_harmonics"), "Least-squares Fourier fit of samples")
-            .def(
-                "eval",
-                [](wrapped_type const & self, double phi)
-                {
-                    double r, dr, ddr;
-                    self.eval(phi, r, dr, ddr);
-                    return py::make_tuple(r, dr, ddr);
-                },
-                py::arg("phi"))
-            //
-            ;
-    }
-
-}; /* end class WrapCamProfile */
-
 class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapMagicFormulaTire
     : public WrapBase<WrapMagicFormulaTire, mb::MagicFormulaTire>
 {
@@ -391,32 +358,6 @@ class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapDriveFunction
 
 }; /* end class WrapDriveFunction */
 
-class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapModalResult
-    : public WrapBase<WrapModalResult, mb::ModalResult>
-{
-
-    using base_type = WrapBase<WrapModalResult, mb::ModalResult>;
-    using wrapped_type = typename base_type::wrapped_type;
-    friend base_type;
-
-    WrapModalResult(py::module & mod, char const * pyname, char const * pydoc)
-        : base_type(mod, pyname, pydoc)
-    {
-        (*this)
-            .def_readonly("n_dof", &wrapped_type::n_dof)
-            .def_property_readonly("frequencies", [](wrapped_type const & self)
-                                   { return self.frequencies; })
-            .def_property_readonly("damping_ratios", [](wrapped_type const & self)
-                                   { return self.damping_ratios; })
-            .def_property_readonly("mode_shapes", [](wrapped_type const & self)
-                                   { return self.mode_shapes; },
-                                   "(n_modes, n_dof): row m is the shape of mode m")
-            //
-            ;
-    }
-
-}; /* end class WrapModalResult */
-
 class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapDynamicsSystem
     : public WrapBase<WrapDynamicsSystem, mb::DynamicsSystem>
 {
@@ -455,13 +396,11 @@ WrapDynamicsSystem::WrapDynamicsSystem(py::module & mod, char const * pyname, ch
         .def("get_body_angular_velocities", &wrapped_type::body_angular_velocities)
         .def("get_sim_time", &wrapped_type::sim_time)
         .def("get_dof", &wrapped_type::dof, "Rank-based DOF from the last init()")
-        .def("set_integrator", &wrapped_type::set_integrator, py::arg("name"), "rk4 (default), rk45, abm4, partition, hybrid, newmark, hht, houbolt")
+        .def("set_integrator", &wrapped_type::set_integrator, py::arg("name"), "rk4 (default), rk45")
         .def("get_integrator", &wrapped_type::integrator)
-        .def("get_last_newton_iterations", &wrapped_type::last_newton_iterations)
         .def("get_last_substeps", &wrapped_type::last_substeps)
         .def("get_last_rejected", &wrapped_type::last_rejected)
         .def("set_tolerances", &wrapped_type::set_tolerances, py::arg("rtol"), py::arg("atol"), "Error tolerances of the rk45 integrator")
-        .def("set_hht_alpha", &wrapped_type::set_hht_alpha, py::arg("alpha"), "HHT-alpha numerical damping, -1/3 <= alpha <= 0")
         .def("get_joint_reactions", &joint_reactions, "Per joint: global reaction force on each body and torque about the joint point; drivers also report 'effort' (actuator force or torque)")
         .def(
             "find_equilibrium",
@@ -553,8 +492,6 @@ WrapDynamicsSystem::WrapDynamicsSystem(py::module & mod, char const * pyname, ch
              { self.add(std::move(joint)); })
         .def("Add", [](wrapped_type & self, mb::ForceElementPtr fe)
              { self.add(std::move(fe)); })
-        .def("Add", [](wrapped_type & self, mb::GearCouplerPtr gc)
-             { self.add(std::move(gc)); })
         //
         ;
 }
@@ -643,24 +580,20 @@ void wrap_factories(py::module & mod)
         },
         "Create a Mobilized body with quaternion [e0,e1,e2,e3] orientation");
 
-    auto joint = [](uint32_t type, std::vector<double> const & pi, std::vector<double> const & pj, std::vector<double> const & qi, std::vector<double> const & qj, std::vector<double> const & ai, std::vector<double> const & aj, mb::BodyPtr body_i, mb::BodyPtr body_j, double drive_omega, double distance)
+    auto joint = [](uint32_t type, std::vector<double> const & pi, std::vector<double> const & pj, std::vector<double> const & qi, std::vector<double> const & qj, std::vector<double> const & ai, std::vector<double> const & aj, mb::BodyPtr body_i, mb::BodyPtr body_j, double distance)
     {
-        return std::make_shared<mb::Joint>(type, to_vector3(pi, "pi"), to_vector3(pj, "pj"), to_vector3(qi, "qi"), to_vector3(qj, "qj"), to_vector3(ai, "ai"), to_vector3(aj, "aj"), std::move(body_i), std::move(body_j), drive_omega, distance);
+        return std::make_shared<mb::Joint>(type, to_vector3(pi, "pi"), to_vector3(pj, "pj"), to_vector3(qi, "qi"), to_vector3(qj, "qj"), to_vector3(ai, "ai"), to_vector3(aj, "aj"), std::move(body_i), std::move(body_j), distance);
     };
     mod.def(
         "create_joint",
         [joint](uint32_t type, std::vector<double> const & pi, std::vector<double> const & pj, std::vector<double> const & qi, std::vector<double> const & qj, std::vector<double> const & ai, std::vector<double> const & aj, mb::BodyPtr body_i, mb::BodyPtr body_j) -> mb::JointPtr
-        { return joint(type, pi, pj, qi, qj, ai, aj, std::move(body_i), std::move(body_j), 0.0, 0.0); },
-        "Create a Joint (type: 0=spherical, 1=revolute, 2=prismatic, 3=driving)");
-    mod.def(
-        "create_joint_driving",
-        [joint](uint32_t type, std::vector<double> const & pi, std::vector<double> const & pj, std::vector<double> const & qi, std::vector<double> const & qj, std::vector<double> const & ai, std::vector<double> const & aj, mb::BodyPtr body_i, mb::BodyPtr body_j, double drive_omega) -> mb::JointPtr
-        { return joint(type, pi, pj, qi, qj, ai, aj, std::move(body_i), std::move(body_j), drive_omega, 0.0); },
-        "Create a driving Joint with angular velocity");
+        { return joint(type, pi, pj, qi, qj, ai, aj, std::move(body_i), std::move(body_j), 0.0); },
+        "Create a Joint (type: 0=spherical, 1=revolute, 2=prismatic, 6=distance, 8=absolute driver, "
+        "10=translational driver, 13=revolute-spherical, 17=strut)");
     mod.def(
         "create_joint_distance",
         [joint](uint32_t type, std::vector<double> const & pi, std::vector<double> const & pj, std::vector<double> const & qi, std::vector<double> const & qj, std::vector<double> const & ai, std::vector<double> const & aj, mb::BodyPtr body_i, mb::BodyPtr body_j, double distance) -> mb::JointPtr
-        { return joint(type, pi, pj, qi, qj, ai, aj, std::move(body_i), std::move(body_j), 0.0, distance); },
+        { return joint(type, pi, pj, qi, qj, ai, aj, std::move(body_i), std::move(body_j), distance); },
         "Create a distance constraint Joint (type 6)");
 
     // Driving constraints (Haug Sec. 9.5).  Each returns a Joint with one row.
@@ -670,7 +603,7 @@ void wrap_factories(py::module & mod)
         {
             mb::Vector3 const z;
             mb::Vector3 const u = to_vector3(direction, "direction");
-            return std::make_shared<mb::Joint>(8, to_vector3(point, "point"), z, z, z, u, u, std::move(body), std::move(ground), 0.0, 0.0, func);
+            return std::make_shared<mb::Joint>(8, to_vector3(point, "point"), z, z, z, u, u, std::move(body), std::move(ground), 0.0, func);
         },
         py::arg("body"),
         py::arg("ground"),
@@ -679,26 +612,12 @@ void wrap_factories(py::module & mod)
         py::arg("func"),
         "Absolute driver (Eq. 9.5.1): direction . r^P - C(t) = 0, direction is global");
     mod.def(
-        "create_distance_driver",
-        [](mb::BodyPtr body_i, mb::BodyPtr body_j, std::vector<double> const & point_i, std::vector<double> const & point_j, mb::DriveFunction const & func) -> mb::JointPtr
-        {
-            mb::Vector3 const z;
-            mb::Vector3 const ax(0.0, 0.0, 1.0);
-            return std::make_shared<mb::Joint>(9, to_vector3(point_i, "point_i"), to_vector3(point_j, "point_j"), z, z, ax, ax, std::move(body_i), std::move(body_j), 0.0, 0.0, func);
-        },
-        py::arg("body_i"),
-        py::arg("body_j"),
-        py::arg("point_i"),
-        py::arg("point_j"),
-        py::arg("func"),
-        "Distance driver (Eq. 9.5.2): |P_i P_j| = C(t), C != 0");
-    mod.def(
         "create_translational_driver",
         [](mb::BodyPtr body_i, mb::BodyPtr body_j, std::vector<double> const & point_i, std::vector<double> const & point_j, std::vector<double> const & axis_i, mb::DriveFunction const & func) -> mb::JointPtr
         {
             mb::Vector3 const z;
             mb::Vector3 const h = to_vector3(axis_i, "axis_i");
-            return std::make_shared<mb::Joint>(10, to_vector3(point_i, "point_i"), to_vector3(point_j, "point_j"), z, z, h, h, std::move(body_i), std::move(body_j), 0.0, 0.0, func);
+            return std::make_shared<mb::Joint>(10, to_vector3(point_i, "point_i"), to_vector3(point_j, "point_j"), z, z, h, h, std::move(body_i), std::move(body_j), 0.0, func);
         },
         py::arg("body_i"),
         py::arg("body_j"),
@@ -707,43 +626,17 @@ void wrap_factories(py::module & mod)
         py::arg("axis_i"),
         py::arg("func"),
         "Relative translational driver (Eq. 9.5.3): h_i . (r_j^P - r_i^P) = C(t)");
-    mod.def(
-        "create_rotational_driver",
-        [](mb::BodyPtr body_i, mb::BodyPtr body_j, std::vector<double> const & axis_i, std::vector<double> const & axis_j, mb::DriveFunction const & func) -> mb::JointPtr
-        {
-            mb::Vector3 const z;
-            return std::make_shared<mb::Joint>(11, z, z, z, z, to_vector3(axis_i, "axis_i"), to_vector3(axis_j, "axis_j"), std::move(body_i), std::move(body_j), 0.0, 0.0, func);
-        },
-        py::arg("body_i"),
-        py::arg("body_j"),
-        py::arg("axis_i"),
-        py::arg("axis_j"),
-        py::arg("func"),
-        "Relative rotational driver (Eq. 9.5.4): angle from f_i to f_j about h_i = C(t)");
 
     // Composite joints (Haug Sec. 9.4.4-9.4.5).  distance <= 0: take it from the pose.
-    auto composite = [](uint32_t type, mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, std::vector<double> const & a_j, std::vector<double> const & f_j, double param, double distance)
+    auto composite = [](uint32_t type, mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, std::vector<double> const & a_j, double distance)
     {
-        return std::make_shared<mb::Joint>(type, to_vector3(p_i, "point_i"), to_vector3(p_j, "point_j"), mb::Vector3(), to_vector3(f_j, "f_j"), to_vector3(a_i, "axis_i"), to_vector3(a_j, "axis_j"), std::move(bi), std::move(bj), param, distance);
+        return std::make_shared<mb::Joint>(type, to_vector3(p_i, "point_i"), to_vector3(p_j, "point_j"), mb::Vector3(), mb::Vector3(), to_vector3(a_i, "axis_i"), to_vector3(a_j, "axis_j"), std::move(bi), std::move(bj), distance);
     };
     std::vector<double> const ez = {0.0, 0.0, 1.0};
-    std::vector<double> const zero3 = {0.0, 0.0, 0.0};
-    mod.def(
-        "create_screw_joint",
-        [=](mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, std::vector<double> const & a_j, double pitch)
-        { return composite(12, std::move(bi), std::move(bj), p_i, p_j, a_i, a_j, zero3, pitch, 0.0); },
-        py::arg("body_i"),
-        py::arg("body_j"),
-        py::arg("point_i"),
-        py::arg("point_j"),
-        py::arg("axis_i"),
-        py::arg("axis_j"),
-        py::arg("pitch"),
-        "Screw joint (Eq. 9.4.26): translation along h_i = pitch * rotation angle [m/rad]");
     mod.def(
         "create_revolute_spherical_joint",
         [=](mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, double distance)
-        { return composite(13, std::move(bi), std::move(bj), p_i, p_j, a_i, ez, zero3, 0.0, distance); },
+        { return composite(13, std::move(bi), std::move(bj), p_i, p_j, a_i, ez, distance); },
         py::arg("body_i"),
         py::arg("body_j"),
         py::arg("point_i"),
@@ -752,100 +645,15 @@ void wrap_factories(py::module & mod)
         py::arg("distance") = 0.0,
         "Revolute-spherical composite joint (Eq. 9.4.29), 2 constraints");
     mod.def(
-        "create_revolute_revolute_joint",
-        [=](mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, std::vector<double> const & a_j, bool orthogonal, double distance)
-        { return composite(orthogonal ? 15 : 14, std::move(bi), std::move(bj), p_i, p_j, a_i, a_j, zero3, 0.0, distance); },
-        py::arg("body_i"),
-        py::arg("body_j"),
-        py::arg("point_i"),
-        py::arg("point_j"),
-        py::arg("axis_i"),
-        py::arg("axis_j"),
-        py::arg("orthogonal") = false,
-        py::arg("distance") = 0.0,
-        "Revolute-revolute composite joint, parallel (Eq. 9.4.30) or orthogonal "
-        "intersecting (Eq. 9.4.31) axes, 4 constraints");
-    mod.def(
-        "create_revolute_translational_joint",
-        [=](mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i, std::vector<double> const & a_j, std::vector<double> const & f_j)
-        { return composite(16, std::move(bi), std::move(bj), p_i, p_j, a_i, a_j, f_j, 0.0, 0.0); },
-        py::arg("body_i"),
-        py::arg("body_j"),
-        py::arg("point_i"),
-        py::arg("point_j"),
-        py::arg("axis_i"),
-        py::arg("axis_j"),
-        py::arg("f_j"),
-        "Revolute-translational composite joint (Eq. 9.4.33): h_i parallel to f_j, "
-        "translation along h_j (f_j perpendicular to h_j), 4 constraints");
-    mod.def(
         "create_strut_joint",
         [=](mb::BodyPtr bi, mb::BodyPtr bj, std::vector<double> const & p_i, std::vector<double> const & p_j, std::vector<double> const & a_i)
-        { return composite(17, std::move(bi), std::move(bj), p_i, p_j, a_i, ez, zero3, 0.0, 0.0); },
+        { return composite(17, std::move(bi), std::move(bj), p_i, p_j, a_i, ez, 0.0); },
         py::arg("body_i"),
         py::arg("body_j"),
         py::arg("point_i"),
         py::arg("point_j"),
         py::arg("axis_i"),
         "Strut composite joint (Eq. 9.4.34): P_j on the line (P_i, h_i)");
-
-    mod.def(
-        "create_gear_coupler",
-        [](mb::JointPtr joint_a, std::string const & kind_a, mb::JointPtr joint_b, std::string const & kind_b, double ratio)
-        {
-            auto kind = [](std::string const & k)
-            {
-                if (k == "rotation")
-                {
-                    return 0;
-                }
-                if (k == "translation")
-                {
-                    return 1;
-                }
-                throw std::invalid_argument("kind must be 'rotation' or 'translation', got '" + k + "'");
-            };
-            return std::make_shared<mb::GearCoupler>(std::move(joint_a), kind(kind_a), std::move(joint_b), kind(kind_b), ratio);
-        },
-        py::arg("joint_a"),
-        py::arg("kind_a"),
-        py::arg("joint_b"),
-        py::arg("kind_b"),
-        py::arg("ratio"),
-        "Gear pair / rack and pinion (Haug 3.4.1): (g_A - g_A0) = ratio (g_B - g_B0). Both "
-        "joints must also be added to the system.");
-    mod.def(
-        "create_point_follower",
-        [](mb::BodyPtr cam, mb::BodyPtr follower, std::vector<double> const & center, std::vector<double> const & normal, std::vector<double> const & point, mb::CamProfile const & profile)
-        {
-            mb::Vector3 const z;
-            mb::Vector3 const n = to_vector3(normal, "normal");
-            return std::make_shared<mb::Joint>(18, to_vector3(center, "center"), to_vector3(point, "point"), z, z, n, n, std::move(cam), std::move(follower), 0.0, 0.0, mb::DriveFunction(), profile);
-        },
-        py::arg("cam"),
-        py::arg("follower"),
-        py::arg("center"),
-        py::arg("normal"),
-        py::arg("point"),
-        py::arg("profile"),
-        "Point (or roller, using the pitch curve) follower on a polar cam profile R(phi), "
-        "phi measured from f to g of the cam plane (Haug 3.4.3)");
-    mod.def(
-        "create_flat_follower",
-        [](mb::BodyPtr cam, mb::BodyPtr follower, std::vector<double> const & center, std::vector<double> const & normal, std::vector<double> const & face_point, std::vector<double> const & face_normal, mb::CamProfile const & support)
-        {
-            mb::Vector3 const z;
-            return std::make_shared<mb::Joint>(19, to_vector3(center, "center"), to_vector3(face_point, "face_point"), z, z, to_vector3(normal, "normal"), to_vector3(face_normal, "face_normal"), std::move(cam), std::move(follower), 0.0, 0.0, mb::DriveFunction(), support);
-        },
-        py::arg("cam"),
-        py::arg("follower"),
-        py::arg("center"),
-        py::arg("normal"),
-        py::arg("face_point"),
-        py::arg("face_normal"),
-        py::arg("support"),
-        "Flat-face follower on a convex cam given by its support function h(psi); "
-        "face_normal points from the face toward the cam (Haug 3.4.2)");
 
     mod.def(
         "create_spring_damper",
@@ -1116,13 +924,6 @@ void wrap_factories(py::module & mod)
         py::arg("torque") = py::none(),
         "Rotational spring-damper-actuator (Haug Sec. 11.4.2). The spring is free at the "
         "construction pose; torque(t) drives body j counterclockwise about axis_i.");
-
-    mod.def(
-        "modal_analysis",
-        [](mb::DynamicsSystem & sys)
-        { return mb::modal_analysis(sys); },
-        py::call_guard<py::gil_scoped_release>(),
-        "Run modal analysis on the current system state");
 }
 
 } /* end namespace */
@@ -1146,18 +947,15 @@ void wrap_multibody(pybind11::module & mod)
     WrapHandle<mb::Body>::commit(mod, "Body", "Rigid body");
     WrapHandle<mb::Ground, mb::Body>::commit(mod, "Ground", "The fixed body");
     WrapHandle<mb::MobilizedBody, mb::Body>::commit(mod, "MobilizedBody", "Moving rigid body");
-    WrapHandle<mb::Joint>::commit(mod, "Joint", "Joint, driver, or cam follower");
+    WrapHandle<mb::Joint>::commit(mod, "Joint", "Joint or driver");
     WrapHandle<mb::ForceElement>::commit(mod, "ForceElement", "Force element between two bodies");
     WrapHandle<mb::RotationalSDA, mb::ForceElement>::commit(mod, "RotationalSDA", "Rotational spring-damper-actuator");
-    WrapHandle<mb::GearCoupler>::commit(mod, "GearCoupler", "Gear pair or rack and pinion");
     WrapHandle<PythonForce, mb::ForceElement>::commit(mod, "PythonForce", "Force element from a Python function");
     WrapTireForce::commit(mod, "TireForce", "Point-contact tire");
     WrapBushing::commit(mod, "Bushing", "Linear 6x6 bushing");
-    WrapCamProfile::commit(mod, "CamProfile", "Periodic cam profile");
     WrapMagicFormulaTire::commit(mod, "MagicFormulaTire", "Reduced Magic Formula tire with theoretical-slip combined slip");
     WrapDriveFunction::commit(mod, "DriveFunction", "Time function C(t) of a driver");
     WrapDynamicsSystem::commit(mod, "DynamicsSystem", "Constrained multibody system");
-    WrapModalResult::commit(mod, "ModalResult", "Result of modal_analysis()");
     wrap_factories(mod);
 }
 

@@ -602,40 +602,6 @@ bool inverse(SimpleArray<double> const & a, SimpleArray<double> & out)
     return lu_solve(a, identity_matrix(nrow(a)), out);
 }
 
-EigenDecomposition eigen_general(SimpleArray<double> const & a)
-{
-    ::solvcon::EigenDecomposition<double> const eig(a, /* compute_vectors */ true, /* balance */ true);
-    auto const & values = eig.eigenvalues();
-    auto const & vectors = eig.eigenvectors();
-    ssize_t const n = nrow(a);
-    EigenDecomposition out{zero_vector(n), zero_vector(n), zero_matrix(n, n)};
-    // The packed real form of LAPACK geev: a complex pair (k, k + 1) with
-    // wi(k) > 0 keeps the real and the imaginary part of vector k.
-    for (ssize_t k = 0; k < n; ++k)
-    {
-        out.wr[k] = values[k].real();
-        out.wi[k] = values[k].imag();
-    }
-    for (ssize_t k = 0; k < n; ++k)
-    {
-        if (out.wi[k] > 0.0 && k + 1 < n)
-        {
-            for (ssize_t i = 0; i < n; ++i)
-            {
-                out.vr(i, k) = vectors(i, k).real();
-                out.vr(i, k + 1) = vectors(i, k).imag();
-            }
-            ++k;
-            continue;
-        }
-        for (ssize_t i = 0; i < n; ++i)
-        {
-            out.vr(i, k) = vectors(i, k).real();
-        }
-    }
-    return out;
-}
-
 } /* end namespace multibody */
 
 } /* end namespace solvcon */

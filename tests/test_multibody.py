@@ -64,28 +64,12 @@ class MultibodyTC(unittest.TestCase):
         np.testing.assert_allclose(np.dot(f_body, rod),
                                    -9.81 * math.cos(0.3), rtol=1e-8)
 
-    def test_drive_function_and_cam_profile(self):
+    def test_drive_function(self):
         f = mb.DriveFunction.sine(2.0, 3.0, 0.0, 1.0)
         c, cd, cdd = f.eval(0.5)
         self.assertAlmostEqual(c, 1.0 + 2.0 * math.sin(1.5), places=14)
         self.assertAlmostEqual(cd, 6.0 * math.cos(1.5), places=14)
         self.assertAlmostEqual(cdd, -18.0 * math.sin(1.5), places=13)
-        phi = np.linspace(0.0, 2.0 * math.pi, 40, endpoint=False)
-        r = 1.0 + 0.2 * np.cos(phi) - 0.1 * np.sin(2.0 * phi)
-        cam = mb.CamProfile.fit(list(phi), list(r), 2)
-        self.assertAlmostEqual(cam.eval(0.7)[0],
-                               1.0 + 0.2 * math.cos(0.7) - 0.1 * math.sin(1.4),
-                               places=12)
-
-    def test_modal_analysis_pendulum(self):
-        system = _pendulum(0.0)
-        res = mb.modal_analysis(system)
-        self.assertEqual(res.n_dof, 1)
-        self.assertEqual(len(res.frequencies), 1)
-        # Linearized frequency sqrt(g / L) / (2 pi); the finite-difference
-        # stiffness is accurate to about 1e-6 relative.
-        self.assertAlmostEqual(res.frequencies[0],
-                               math.sqrt(9.81) / (2.0 * math.pi), delta=1e-5)
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4 tw=79:

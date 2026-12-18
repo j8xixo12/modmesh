@@ -3,7 +3,8 @@
 
 
 """
-Tests for the composite joints of Haug Sec. 9.4.4-9.4.5.
+Tests for the revolute-spherical and strut composite joints of Haug
+Sec. 9.4.4-9.4.5.
 
 Rules under test:
 
@@ -11,8 +12,6 @@ Rules under test:
   Haug states for that joint.
 * A free body under gravity on each composite joint conserves energy up to
   RK4 truncation error: the drift falls with the RK4 order when dt halves.
-* A driven screw joint translates by pitch * angle, also over several
-  revolutions.
 """
 
 import numpy as np
@@ -22,7 +21,6 @@ from solvcon import multibody
 from solvcon.multibody.tools.arrays import result_arrays
 
 Z = [0.0, 0.0, 0.0]
-AX = [1.0, 0.0, 0.0]
 AZ = [0.0, 0.0, 1.0]
 R0 = [0.0, 0.0, 0.8]  # body origin; body frame = global frame at start
 OFF = [0.6, -0.0, -0.8]  # local point -> global (0.6, 0, 0), d = (-0.6, 0, 0)
@@ -46,25 +44,14 @@ def make(mbs, kind, g, b):
     :return: (joint, expected relative DOF)
     :rtype: tuple
     """
-    if kind == "screw":
-        return mbs.create_screw_joint(g, b, Z, Z, AZ, AZ, pitch=0.05), 1
     if kind == "rev_sph":
         return mbs.create_revolute_spherical_joint(g, b, Z, OFF, AZ), 4
-    if kind == "rev_rev_parallel":
-        return mbs.create_revolute_revolute_joint(g, b, Z, OFF, AZ, AZ), 2
-    if kind == "rev_rev_orthogonal":
-        return mbs.create_revolute_revolute_joint(g, b, Z, OFF, AZ, AX,
-                                                  orthogonal=True), 2
-    if kind == "rev_trans":
-        return mbs.create_revolute_translational_joint(g, b, Z, OFF, AZ, AX,
-                                                       f_j=AZ), 2
     if kind == "strut":
         return mbs.create_strut_joint(g, b, Z, Z, AZ), 4
     raise ValueError(kind)
 
 
-KINDS = ["screw", "rev_sph", "rev_rev_parallel", "rev_rev_orthogonal",
-         "rev_trans", "strut"]
+KINDS = ["rev_sph", "strut"]
 
 
 def build(mbs, kind, omega=Z, gravity=Z, dt=1e-3):
@@ -132,28 +119,5 @@ def test_energy_drift_converges_with_rk4_order(mbs, kind):
         assert np.log2(d1 / d2) > 2.8, (d1, d2)
     assert d2 < 1e-3
     assert c2 < 1e-6
-
-
-def test_driven_screw_translates_by_pitch_times_angle(mbs):
-    s = mbs.DynamicsSystem(1e-2)
-    g = mbs.create_ground(0)
-    b = mbs.create_mobilized_body_quat(1, R0, Z, Z, [1, 0, 0, 0], Z, Z, 1.0,
-                                       [0.1, 0.1, 0.1], Z, Z)
-    s.Add(g)
-    s.Add(b)
-    s.Add(mbs.create_screw_joint(g, b, Z, Z, AZ, AZ, pitch=0.05))
-    f = mbs.DriveFunction.polynomial([0.0, 3.0, 1.0])
-    s.Add(mbs.create_rotational_driver(body_i=g, body_j=b, axis_i=AZ,
-                                       axis_j=AZ, func=f))
-    s.init()
-    for k in range(1, 401):  # C(4 s) = 28 rad: more than 4 revolutions
-        s.solve()
-        c, cd, cdd = f.eval(k * 1e-2)
-        assert np.asarray(s.get_body_positions())[1][2] == pytest.approx(
-            0.8 + 0.05 * c, abs=1e-10)
-        assert np.asarray(s.get_body_velocities())[1][2] == pytest.approx(
-            0.05 * cd, abs=1e-9)
-        assert np.asarray(s.get_body_accelerations())[1][2] == pytest.approx(
-            0.05 * cdd, abs=1e-9)
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

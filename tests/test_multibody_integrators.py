@@ -3,21 +3,16 @@
 
 
 """
-Tests for the time integrators (Haug 7.3-7.4, Rui TMM 7.3).
+Tests for the time integrators (Haug 7.3-7.4).
 
 Rules under test:
 
-* Every integrator converges with at least its theoretical order: rk4, abm4,
-  partition, hybrid are 4th order; newmark and houbolt are 2nd order.
-* partition, hybrid, newmark, and houbolt keep the position constraints at
-  solver tolerance; rk4 and abm4 keep them at truncation-error level.
-* On a stiff spring (omega h > 2.8), explicit rk4 diverges, the trapezoidal
-  Newmark rule keeps the amplitude, and Houbolt damps it.
+* Fixed-step rk4 converges at fourth order.
+* Both methods keep position constraint drift below 1e-5.
+* On a stiff spring (omega h > 2.8), explicit rk4 diverges.
 * All integrators agree on a tumbling 3D double pendulum.
 * On a gyroscopic case with fast transients (revolute-spherical body), the
-  adaptive rk45 conserves energy to 1e-6 where fixed-step rk4 loses 6e-3,
-  hht stays stable with exact constraints, and classic newmark reports a
-  Newton failure instead of returning a wrong state.
+  adaptive rk45 conserves energy to 1e-6.
 """
 
 import math
@@ -31,11 +26,7 @@ from solvcon.multibody.tools.arrays import result_arrays
 Z = [0.0, 0.0, 0.0]
 AZ = [0.0, 0.0, 1.0]
 G = 9.81
-ALL = ["rk4", "rk45", "abm4", "partition", "hybrid", "newmark", "hht",
-       "houbolt"]
-ORDER = {"rk4": 4, "abm4": 4, "partition": 4, "hybrid": 4, "newmark": 2,
-         "hht": 2, "houbolt": 2}
-FIXED_STEP = [n for n in ALL if n in ORDER]
+ALL = ["rk4", "rk45"]
 
 
 @pytest.fixture
@@ -85,15 +76,12 @@ def reference():
     return angle_at(multibody, 2.5e-4, "rk4")
 
 
-@pytest.mark.parametrize("name", FIXED_STEP)
-def test_convergence_order(mbs, reference, name):
-    h = 0.02 if ORDER[name] == 4 else 0.01
-    e1 = abs(angle_at(mbs, h, name) - reference)
-    e2 = abs(angle_at(mbs, h / 2, name) - reference)
+def test_rk4_convergence_order(mbs, reference):
+    h = 0.02
+    e1 = abs(angle_at(mbs, h, "rk4") - reference)
+    e2 = abs(angle_at(mbs, h / 2, "rk4") - reference)
     order = math.log2(e1 / e2)
-    # At least the theoretical order; on this case abm4 and partition show
-    # pre-asymptotic orders near 4.7 and 5.6 with errors below 1e-6.
-    assert order > ORDER[name] - 0.3, (name, e1, e2, order)
+    assert order > 3.7, (e1, e2, order)
 
 
 def double_pendulum_3d(mbs, dt, integrator):
@@ -125,8 +113,7 @@ def test_constraint_drift(mbs, name):
         s.solve()
         c = result_arrays(s.evaluate_constraints(s.get_sim_time()))["C"]
         worst = max(worst, np.max(np.abs(c)))
-    limit = 1e-5 if name in ("rk4", "rk45", "abm4") else 1e-10
-    assert worst < limit, (name, worst)
+    assert worst < 1e-5, (name, worst)
 
 
 @pytest.mark.parametrize("name", ALL)
@@ -137,9 +124,8 @@ def test_integrators_agree_on_tumbling_double_pendulum(mbs, name):
     s = double_pendulum_3d(mbs, 1e-3, name)
     for _ in range(500):
         s.solve()
-    tol = 1e-3 if ORDER.get(name, 4) == 2 else 1e-7
     np.testing.assert_allclose(np.asarray(s.get_body_positions()),
-                               np.asarray(ref.get_body_positions()), atol=tol)
+                               np.asarray(ref.get_body_positions()), atol=1e-7)
 
 
 def stiff_spring(mbs, integrator, dt=1e-3):
@@ -162,22 +148,6 @@ def test_stiff_spring_rk4_diverges(mbs):
     with pytest.raises(RuntimeError):
         for _ in range(1000):
             s.solve()
-
-
-def test_stiff_spring_newmark_keeps_amplitude(mbs):
-    s = stiff_spring(mbs, "newmark")
-    amp = 0.0
-    for _ in range(1000):
-        s.solve()
-        amp = max(amp, abs(np.asarray(s.get_body_positions())[1][1] + 0.5))
-    assert 0.9e-3 < amp < 1.001e-3
-
-
-def test_stiff_spring_houbolt_damps_high_frequency(mbs):
-    s = stiff_spring(mbs, "houbolt")
-    for _ in range(1000):
-        s.solve()
-    assert abs(np.asarray(s.get_body_positions())[1][1] + 0.5) < 0.1e-3
 
 
 def test_unknown_integrator_is_rejected(mbs):
@@ -235,26 +205,5 @@ def test_rk45_error_follows_tolerance(mbs, reference):
         qq = np.asarray(s.get_body_quaternions())[1]
         errs.append(abs(2.0 * math.atan2(qq[3], qq[0]) - reference))
     assert errs[1] < errs[0] / 50
-
-
-def test_hht_is_stable_on_fast_gyroscopic_transient(mbs):
-    s = rev_sph_body(mbs, "hht")
-    for _ in range(2000):
-        s.solve()
-        c = result_arrays(s.evaluate_constraints(s.get_sim_time()))["C"]
-        assert np.max(np.abs(c)) < 1e-12
-
-
-def test_newmark_reports_failure_on_fast_gyroscopic_transient(mbs):
-    s = rev_sph_body(mbs, "newmark")
-    with pytest.raises(RuntimeError, match="Newton did not converge"):
-        for _ in range(2000):
-            s.solve()
-
-
-def test_hht_alpha_range_is_checked(mbs):
-    s = mbs.DynamicsSystem(1e-3)
-    with pytest.raises(ValueError):
-        s.set_hht_alpha(-0.5)
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

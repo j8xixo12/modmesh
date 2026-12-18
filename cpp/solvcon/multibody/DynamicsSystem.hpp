@@ -16,7 +16,6 @@
 
 #include <solvcon/multibody/Body.hpp>
 #include <solvcon/multibody/ForceElement.hpp>
-#include <solvcon/multibody/GearCoupler.hpp>
 #include <solvcon/multibody/Joint.hpp>
 #include <solvcon/multibody/kinematics.hpp>
 
@@ -35,8 +34,7 @@ namespace multibody
 /**
  * Full constraint set at one state (Haug Eq. 9.6.5), without stabilization
  * terms.  The row layout is 7 ground rows, the joint rows in insertion order,
- * the gear coupler rows, and one Euler-parameter normalization row per mobile
- * body (Eq. 9.6.3).  The columns are [r, p] of each body (7 nbody).
+ * and one Euler-parameter normalization row per mobile body (Eq. 9.6.3).  The columns are [r, p] of each body (7 nbody).
  */
 struct ConstraintEval
 {
@@ -123,7 +121,6 @@ public:
     void add(BodyPtr body) { m_bodies.push_back(std::move(body)); }
     void add(JointPtr joint) { m_joints.push_back(std::move(joint)); }
     void add(ForceElementPtr element) { m_force_elements.push_back(std::move(element)); }
-    void add(GearCouplerPtr coupler) { m_couplers.push_back(std::move(coupler)); }
 
     /// Forward positioning of tree topologies through the point-coincidence joints.
     void assemble();
@@ -135,11 +132,9 @@ public:
     /// Build the augmented system [M Cq^T; Cq 0]; stabilize = false omits the Baumgarte terms.
     void build_system(bool stabilize = true);
 
-    /// Time integrator: "rk4" (default), "rk45", "abm4", "partition", "hybrid", "newmark", "hht", "houbolt".
+    /// Time integrator: "rk4" (default), "rk45".
     void set_integrator(std::string const & name);
     std::string integrator() const;
-    /// Newton iterations of the last implicit step (0 for explicit methods).
-    int32_t last_newton_iterations() const { return m_last_newton_iterations; }
     /// Accepted and rejected internal steps of the last rk45 solve().
     int32_t last_substeps() const { return m_rk45_substeps; }
     int32_t last_rejected() const { return m_rk45_rejected; }
@@ -149,8 +144,6 @@ public:
         m_rk45_rtol = rtol;
         m_rk45_atol = atol;
     }
-    /// HHT-alpha parameter, -1/3 <= alpha <= 0 (0 is the trapezoidal Newmark).
-    void set_hht_alpha(double alpha);
 
     uint32_t nbody() const { return static_cast<uint32_t>(m_bodies.size()); }
     uint32_t njoint() const { return static_cast<uint32_t>(m_joints.size()); }
@@ -225,13 +218,7 @@ private:
     enum class IntegratorKind
     {
         RK4,
-        ABM4,
-        Partition,
-        Hybrid,
-        Newmark,
-        Houbolt,
-        RK45,
-        HHT
+        RK45
     };
 
     bool has_state() const { return m_q.ndim() == 2 && m_q.shape(0) == static_cast<ssize_t>(nbody()); }
@@ -247,24 +234,10 @@ private:
     void solve_dynamic();
     SimpleArray<double> equilibrium_residual(SimpleArray<double> const & x);
 
-    // Integrators (Integrators.cpp).  The packed state is x = [r_i; p_i] and
-    // xd = [v_i; p_dot_i] per body (7 nbody each).
     void reset_integrator_state();
     void step_rk4();
-    void step_abm4();
-    void step_partition();
-    void step_hybrid();
-    void step_newmark();
-    void step_houbolt();
     void step_rk45();
     void after_step();
-    void pack_state(SimpleArray<double> & x, SimpleArray<double> & xd) const;
-    void unpack_state(SimpleArray<double> const & x, SimpleArray<double> const & xd);
-    SimpleArray<double> accel_at(SimpleArray<double> const & x, SimpleArray<double> const & xd, double t);
-    void select_partition(small_vector<ssize_t> & indep, small_vector<ssize_t> & dep);
-    void project_dependent(SimpleArray<double> & x, SimpleArray<double> & xd, double t, small_vector<ssize_t> const & indep, small_vector<ssize_t> const & dep);
-    void implicit_step(bool houbolt, double h, double alpha = 0.0);
-    void newmark_substeps(double h, int32_t depth, double alpha = 0.0);
     /// Derivative of the state array q_in at time t (the stabilized equations of motion).
     void dynamic_function(SimpleArray<double> const & q_in, SimpleArray<double> & qd_out, double t);
 
@@ -274,16 +247,11 @@ private:
     double m_eval_time = 0.0; ///< Time of the last update_joints() (the force elements use it).
 
     IntegratorKind m_integrator = IntegratorKind::RK4;
-    int32_t m_last_newton_iterations = 0;
     double m_rk45_rtol = 1e-9;
     double m_rk45_atol = 1e-12;
-    double m_hht_alpha = -0.05;
     double m_rk45_h = 0.0; ///< Last accepted internal step of rk45.
     int32_t m_rk45_rejected = 0;
     int32_t m_rk45_substeps = 0;
-    std::vector<SimpleArray<double>> m_abm_history; ///< f_{n-3}, f_{n-2}, f_{n-1}.
-    std::vector<SimpleArray<double>> m_past_positions; ///< Houbolt: x_{n-2}, x_{n-1}.
-    SimpleArray<double> m_newmark_acc; ///< Newmark: a_n.
 
     SimpleArray<double> m_q; ///< (nbody, STATE_WIDTH).
     SimpleArray<double> m_cq;
@@ -299,7 +267,6 @@ private:
     std::vector<BodyPtr> m_bodies;
     std::vector<JointPtr> m_joints;
     std::vector<ForceElementPtr> m_force_elements;
-    std::vector<GearCouplerPtr> m_couplers; ///< Their rows follow the joint rows.
 
 }; /* end class DynamicsSystem */
 
