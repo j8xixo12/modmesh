@@ -21,7 +21,7 @@ A setup is a dict in the units of a setup sheet:
   by the dyno curves of that damper.
 * ``arb_rate`` (N m/deg): the anti-roll bar torsion rate, when the corner
   has a bar.
-* ``tire_rate`` (N/mm): the tire vertical rate (pressure).
+* ``tire_rate`` (N/mm): the assumed vertical stiffness of the tire.
 
 :func:`readouts` gives the engineering numbers at the static travel: the
 motion ratio, the wheel rate, the ride rate (the wheel rate in series with
@@ -40,13 +40,14 @@ import numpy as np
 
 from . import axle
 from . import kc
+from . import model as model_mod
 from . import ride
-from .model import MM, curve_slope, damper_table
 
 __all__ = [  # noqa: F822
     'FIELDS',
     'apply',
     'baseline',
+    'click_range',
     'load',
     'readouts',
     'save',
@@ -77,19 +78,19 @@ def baseline(model):
     :return: setup dict; only the fields the model has
     """
     out = {'spring_rate': model.spring_k * 1e-3,
-           'ride_height': -model.static_travel / MM,
+           'ride_height': -model.static_travel / model_mod.MM,
            'tire_rate': model.tire_k * 1e-3}
     if model.stops is not None:
         out['bump_stop_gap'] = (model.stops["bump_travel"]
-                                - model.static_travel) / MM
-    if _adjustable(model):
-        out['bump_clicks'] = int(model.damper_spec.get("bump_clicks", 0))
-        out['rebound_clicks'] = int(model.damper_spec.get(
-            "rebound_clicks", 0))
+                                - model.static_travel) / model_mod.MM
+    clicks = click_range(model)
+    if clicks is not None:
+        for key in ('bump_clicks', 'rebound_clicks'):
+            out[key] = float(model.damper_spec.get(key, clicks[0]))
     elif model.damper_curve is not None:
-        out['damper_bump'] = curve_slope(model.damper_curve, -1e-9) * 1e-3
-        out['damper_rebound'] = curve_slope(model.damper_curve,
-                                            1e-9) * 1e-3
+        bump, rebound = model_mod.low_speed_slopes(model.damper_curve)
+        out['damper_bump'] = bump * 1e-3
+        out['damper_rebound'] = rebound * 1e-3
     else:
         out['damper_bump'] = out['damper_rebound'] = model.spring_c * 1e-3
     if model.arb is not None:
@@ -106,6 +107,14 @@ def click_range(model):
     return clicks[0], clicks[-1]
 
 
+def _damper_scale(old, new, side):
+    if new == old:
+        return 1.0
+    if old == 0.0:
+        raise ValueError(f"cannot scale a zero low-speed {side} slope")
+    return new / old
+
+
 def apply(model, setup):
     """A copy of ``model`` with ``setup`` applied.
 
@@ -118,18 +127,21 @@ def apply(model, setup):
     if unknown:
         raise ValueError(f"model '{model.name}' has no setup field "
                          f"{', '.join(sorted(unknown))}")
-    m = copy.deepcopy(model)
     v = dict(base, **setup)
+    for key, value in v.items():
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be finite")
+    m = copy.deepcopy(model)
     if v['spring_rate'] <= 0.0 or v['tire_rate'] <= 0.0:
         raise ValueError("the spring and tire rates must be positive")
     m.spring_k = float(v['spring_rate']) * 1e3
     m.tire_k = float(v['tire_rate']) * 1e3
-    m.static_travel = -float(v['ride_height']) * MM
+    m.static_travel = -float(v['ride_height']) * model_mod.MM
     if m.stops is not None:
         # A full-length adjustable coilover: the ride height moves the
         # damper with the corner, so the stroke to the droop stop stays;
         # the bump stop gap is its own setting.
-        gap = float(v['bump_stop_gap']) * MM
+        gap = float(v['bump_stop_gap']) * model_mod.MM
         if gap <= 0.0:
             raise ValueError("the bump stop gap must be positive")
         shift = m.static_travel - model.static_travel
@@ -139,28 +151,28 @@ def apply(model, setup):
         spec = dict(m.damper_spec, bump_clicks=v['bump_clicks'],
                     rebound_clicks=v['rebound_clicks'])
         m.damper_spec = spec
-        m.damper_curve = damper_table(spec)
+        m.damper_curve = model_mod.damper_table(spec)
     else:
         bump, rebound = float(v['damper_bump']), float(v['damper_rebound'])
         if bump < 0.0 or rebound < 0.0:
             raise ValueError("the damper slopes must not be negative")
-        if m.damper_curve is None and bump == rebound:
-            m.spring_c = bump * 1e3
+        if m.damper_curve is None:
+            if bump == rebound:
+                m.spring_c = bump * 1e3
+            else:
+                m.damper_curve = model_mod.damper_table(
+                    {"kind": "asymmetric", "bump": bump, "rebound": rebound})
         else:
-            # Scale each side of the curve to its new low-speed slope.
-            old = m.damper_curve or damper_table(
-                {"kind": "asymmetric", "bump": m.spring_c * 1e-3,
-                 "rebound": m.spring_c * 1e-3})
-            sb = curve_slope(old, -1e-9) * 1e-3
-            sr = curve_slope(old, 1e-9) * 1e-3
-            vel, force = old
-            force = [f * (bump / sb if x < 0.0 else rebound / sr)
-                     if (sb if x < 0.0 else sr) > 0.0 else 0.0
+            sb = _damper_scale(base['damper_bump'], bump, 'bump')
+            sr = _damper_scale(base['damper_rebound'], rebound, 'rebound')
+            vel, force = m.damper_curve
+            if sb != sr:
+                vel, force = model_mod.damper_with_origin(m.damper_curve)
+            force = [f * (sb if x < 0.0 else sr)
                      for x, f in zip(vel, force)]
-            m.damper_curve = (list(vel), force)
+            m.damper_curve = (vel, force)
     if m.damper_curve is not None:
-        m.spring_c = 0.5 * (curve_slope(m.damper_curve, -1e-9)
-                            + curve_slope(m.damper_curve, 1e-9))
+        m.spring_c = 0.5 * sum(model_mod.low_speed_slopes(m.damper_curve))
     if 'arb_rate' in v:
         if v['arb_rate'] < 0.0:
             raise ValueError("the bar rate must not be negative")
@@ -215,12 +227,12 @@ def readouts(mbs, model, sprung_mass, gravity=9.81, axle_roll=True):
     if curve is None:
         c_b = c_r = model.spring_c
     else:
-        c_b, c_r = curve_slope(curve, -1e-9), curve_slope(curve, 1e-9)
+        c_b, c_r = model_mod.low_speed_slopes(curve)
     crit = 2.0 * math.sqrt(k_ride * sprung_mass)
     sweep = kc.bump_sweep(mbs, model, [s0])
     deg = 180.0 / math.pi
     out = {
-        'static_travel': s0 / MM,
+        'static_travel': s0 / model_mod.MM,
         'motion_ratio': mr,
         'wheel_rate': k_w * 1e-3,
         'ride_rate': k_ride * 1e-3,
@@ -231,15 +243,16 @@ def readouts(mbs, model, sprung_mass, gravity=9.81, axle_roll=True):
         'damping_ratio_rebound': c_r * mr * mr / crit,
         'camber': float(sweep['camber'][0]) * deg,
         'toe': float(sweep['toe'][0]) * deg,
-        'roll_center': float(sweep['roll_center'][0]) / MM,
+        'roll_center': float(sweep['roll_center'][0]) / model_mod.MM,
         'static_load': lin.static_load,
     }
     if not math.isnan(float(sweep['caster'][0])):
         out['caster'] = float(sweep['caster'][0]) * deg
         out['kpi'] = float(sweep['kpi'][0]) * deg
     if model.stops is not None:
-        out['bump_travel_left'] = (model.stops["bump_travel"] - s0) / MM
-        out['droop_travel_left'] = (s0 - model.stops["droop_travel"]) / MM
+        stops = model.stops
+        out['bump_travel_left'] = (stops["bump_travel"] - s0) / model_mod.MM
+        out['droop_travel_left'] = (s0 - stops["droop_travel"]) / model_mod.MM
     if axle_roll:
         travels = [-2e-3, 0.0, 2e-3]
         springs = axle.roll_sweep(mbs, model, travels, False, offset=s0)

@@ -20,6 +20,23 @@ DATA_DIR = Path(__file__).parent / "data"
 MM = 1e-3
 
 
+def damper_with_origin(curve):
+    """Include the origin before independently changing bump and rebound.
+
+    Splitting a linear segment at zero shaft speed must preserve the
+    original force there. Allow 1e-9 N for interpolation roundoff.
+    """
+    speed, force = curve
+    if not (len(speed) and speed[0] < 0.0 < speed[-1]
+            and abs(np.interp(0.0, speed, force)) <= 1e-9):
+        raise ValueError("independent bump and rebound need both directions "
+                         "of shaft speed and zero force at rest")
+    i = int(np.searchsorted(speed, 0.0))
+    if speed[i] == 0.0:
+        return curve
+    return ([*speed[:i], 0.0, *speed[i:]], [*force[:i], 0.0, *force[i:]])
+
+
 def damper_table(spec):
     """The force-velocity table of a damper block, in SI.
 
@@ -36,8 +53,8 @@ def damper_table(spec):
       curves: ``velocity`` (mm/s) and ``curves``, ``{click: forces (N)}``
       of the clicks on the dyno, with the settings ``bump_clicks`` and
       ``rebound_clicks``.  A click between two measured clicks
-      interpolates their forces.  The click numbers mean nothing by
-      themselves: only the measured curves of one damper define them.
+      interpolates their forces. Combining different settings requires
+      both curves to pass through zero force at zero shaft speed.
 
     :param spec: the damper block of a model file
     :type spec: dict
@@ -58,15 +75,18 @@ def damper_table(spec):
                   for k, v in spec["curves"].items()}
         if not curves:
             raise ValueError("damper: a click map needs measured curves")
+        if not np.all(np.isfinite(velocities)):
+            raise ValueError("damper: velocities must be finite")
         for click, forces in curves.items():
             if len(forces) != len(velocities):
                 raise ValueError(f"damper: click {click} has "
                                  f"{len(forces)} forces for "
                                  f"{len(velocities)} velocities")
+            if not np.all(np.isfinite(forces)):
+                raise ValueError(f"damper: nonfinite forces at click {click}")
         measured = sorted(curves)
 
-        def at(click, k):
-            click = float(click)
+        def at(click):
             if not measured[0] <= click <= measured[-1]:
                 raise ValueError(f"damper: click {click:g} is outside the "
                                  f"measured clicks {measured[0]} to "
@@ -74,15 +94,21 @@ def damper_table(spec):
             hi = next(c for c in measured if c >= click)
             lo = max(c for c in measured if c <= click)
             if hi == lo:
-                return curves[lo][k]
+                return curves[lo]
             w = (click - lo) / (hi - lo)
-            return (1.0 - w) * curves[lo][k] + w * curves[hi][k]
+            return [(1.0 - w) * f + w * g
+                    for f, g in zip(curves[lo], curves[hi])]
 
-        bump = spec.get("bump_clicks", measured[0])
-        rebound = spec.get("rebound_clicks", measured[0])
-        forces = [at(bump, k) if v < 0.0 else
-                  (at(rebound, k) if v > 0.0 else 0.0)
-                  for k, v in enumerate(velocities)]
+        bump = float(spec.get("bump_clicks", measured[0]))
+        rebound = float(spec.get("rebound_clicks", measured[0]))
+        if bump == rebound:
+            forces = at(bump)
+        else:
+            _, compression = damper_with_origin((velocities, at(bump)))
+            velocities, extension = damper_with_origin(
+                (velocities, at(rebound)))
+            forces = [b if v < 0.0 else r
+                      for v, b, r in zip(velocities, compression, extension)]
     elif "table" == kind:
         velocities = [float(v) * MM for v in spec["velocity"]]
         forces = [float(f) for f in spec["force"]]
@@ -110,6 +136,8 @@ def damper_table(spec):
                          "asymmetric)")
     if len(velocities) != len(forces) or len(velocities) < 2:
         raise ValueError("damper: the curve needs two or more points")
+    if not np.all(np.isfinite(velocities)) or not np.all(np.isfinite(forces)):
+        raise ValueError("damper: velocities and forces must be finite")
     if any(b <= a for a, b in zip(velocities[:-1], velocities[1:])):
         raise ValueError("damper: the velocities must increase")
     if any(f * v < 0.0 for v, f in zip(velocities, forces)):
@@ -145,6 +173,11 @@ def curve_slope(curve, velocity):
     hi = int(np.clip(np.searchsorted(vs, velocity, side="right"), 1,
                      len(vs) - 1))
     return float((fs[hi] - fs[hi - 1]) / (vs[hi] - vs[hi - 1]))
+
+
+def low_speed_slopes(curve):
+    """The bump and rebound slopes (N.s/m) on either side of rest."""
+    return curve_slope(curve, -1e-9), curve_slope(curve, 1e-9)
 
 
 class CornerModel:
@@ -314,8 +347,7 @@ class CornerModel:
             self.damper_curve = damper_table(s["damper"])
             # The linear analyses (K&C, modes, the linear ride response)
             # use the mean of the bump and rebound slopes at zero speed.
-            self.spring_c = 0.5 * (curve_slope(self.damper_curve, -1e-9)
-                                   + curve_slope(self.damper_curve, 1e-9))
+            self.spring_c = 0.5 * sum(low_speed_slopes(self.damper_curve))
         # Travel stops on the spring line (bump stop, droop stop), in SI:
         # the wheel travels (m) where they touch, rates N/m and N/m^2, and
         # damping N.s/m.  None: the corner has no stops.

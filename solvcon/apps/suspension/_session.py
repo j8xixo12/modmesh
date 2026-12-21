@@ -144,8 +144,7 @@ def _curve_text(model):
     force at the fastest table point of each direction."""
     curve = model.damper_curve
     mod = sys.modules[type(model).__module__]
-    bump = mod.curve_slope(curve, -1e-9) * 1.e-3
-    rebound = mod.curve_slope(curve, 1e-9) * 1.e-3
+    bump, rebound = (c * 1.e-3 for c in mod.low_speed_slopes(curve))
     return (f"curve: bump {bump:g}, rebound {rebound:g} N.s/mm at low "
             f"speed; {curve[1][0]:.0f} N at {curve[0][0] * MM:g} mm/s to "
             f"{curve[1][-1]:.0f} N at {curve[0][-1] * MM:g} mm/s")
