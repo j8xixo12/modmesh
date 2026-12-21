@@ -146,6 +146,9 @@ class ResultStore(object):
                 self._originals[stem] = copy.deepcopy(
                     {'out': out, 'inputs': inputs})
                 try:
+                    if 'inputs' in out and out['inputs'] != inputs:
+                        raise ValueError("replay inputs differ from "
+                                         "embedded inputs")
                     _check_replay(**self._originals[stem])
                 except (TypeError, ValueError) as exc:
                     self._pin_errors[stem] = str(exc)

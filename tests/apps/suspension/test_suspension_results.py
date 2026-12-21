@@ -6,6 +6,7 @@
 of other inputs and never drops it, the value it was computed with takes
 the mark away, and a new run replaces it."""
 
+import copy
 import pathlib
 import tempfile
 import unittest
@@ -191,6 +192,42 @@ class ResultSnapshotTC(unittest.TestCase):
         a, b = self.store.pair('car')
         self.assertEqual(1., a['out']['replay_input']['time'][1])
         self.assertEqual(1., b['out']['replay_input']['time'][1])
+
+    def test_embedded_inputs_must_match_explicit_inputs(self):
+        self.inputs.update(tire_factor=1., sources={'speed': 'gps'},
+                           window=(0., 1.))
+        self.put_pin('A')
+        self.put_pin('B')
+        for key, value in (('tire_factor', 0.8),
+                           ('sources', {'speed': 'wheel'})):
+            with self.subTest(key=key):
+                embedded = copy.deepcopy(self.inputs)
+                embedded[key] = value
+                out = dict(self.replay(), inputs=embedded)
+                self.store.put('car', out, self.inputs)
+                self.assertIs(out, self.store.get('car'))
+                self.assertFalse(self.store.can_pin('car'))
+                with self.assertRaisesRegex(ValueError, 'inputs differ'):
+                    self.store.pin('car', 'A')
+                a, b = self.store.pair('car')
+                self.assertEqual(a['inputs'], self.inputs)
+                self.assertEqual(b['inputs'], self.inputs)
+
+    def test_matching_and_single_input_sources_can_be_pinned(self):
+        self.inputs.update(tire_factor=1., sources={'speed': 'gps'},
+                           window=(0., 1.))
+        for mode in ('matching', 'explicit', 'embedded'):
+            with self.subTest(mode=mode):
+                out = self.replay()
+                if mode != 'explicit':
+                    out['inputs'] = copy.deepcopy(self.inputs)
+                if mode == 'embedded':
+                    self.store.put('car', out)
+                else:
+                    self.store.put('car', out, self.inputs)
+                self.assertTrue(self.store.can_pin('car'))
+                self.store.pin('car', 'A')
+                self.assertEqual(self.pinned_a()['inputs'], self.inputs)
 
     def test_incomplete_output_cannot_replace_a_good_slot(self):
         self.put_pin('A')
