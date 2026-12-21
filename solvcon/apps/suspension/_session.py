@@ -34,10 +34,14 @@ import sys
 
 import numpy as np
 
+from ...multibody.suspension import driving, racechrono
+from . import _channels
+
 __all__ = [
     'AXLES',
     'SuspensionSession',
     'alignment',
+    'log_revision',
     'set_alignment',
 ]
 
@@ -109,8 +113,23 @@ def smooth_height(along, height, window=None):
     return (total[hi] - total[lo]) / (hi - lo)
 
 
+def log_revision(path):
+    """Identify a replaced or edited log when its path stays the same."""
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+            stat.st_ctime_ns)
+
+
 def _replay_window(motion, start, length, steer, max_gap):
     """Limit the window to the common support of the solver inputs."""
+    end = start + length
+    if not math.isfinite(end) or length <= 0.0:
+        raise ValueError("a replay needs a finite window of positive length")
     time = motion['time']
     required = ['ax', 'ay']
     if 'speed' in motion:
@@ -119,24 +138,30 @@ def _replay_window(motion, start, length, steer, max_gap):
         required.append('steering_wheel')
     valid = np.logical_and.reduce([np.isfinite(motion[key])
                                    for key in required])
-    samples = np.flatnonzero(valid)
+    samples = time[valid]
     if not len(samples):
         raise ValueError("no common valid range for " + ', '.join(required))
-    lo, hi = time[samples[0]], time[samples[-1]]
-    end = start + length
-    inside = (time >= max(start, lo)) & (time <= min(end, hi))
+    lo, hi = samples[0], samples[-1]
+    # Reconstructing start + (last - start) can miss last by one ULP.
+    last = min(hi, np.nextafter(end, np.inf))
+    inside = (time >= max(start, lo)) & (time <= last)
     span = f"valid range {lo:.3f} to {hi:.3f} s"
-    if not valid[inside].all() or np.any(np.diff(time[inside]) > max_gap):
+    window = time[inside]
+    if not valid[inside].all() or racechrono.time_gaps(window, max_gap).any():
         raise ValueError(f"gap in replay inputs within {lo:.3f} to "
                          f"{hi:.3f} s ({', '.join(required)})")
     if inside.sum() < 2:
         raise ValueError(f"no samples or too few from {start:g} to "
                          f"{end:g} s; {span}")
-    window = time[inside]
-    if start < lo or end > hi:
+    # Either bound can lie inside a gap with no rows in the CSV.
+    gaps = racechrono.time_gaps(samples, max_gap)
+    starts = np.r_[lo, samples[1:][gaps]]
+    ends = np.nextafter(np.r_[samples[:-1][gaps], hi], np.inf)
+    clipped = not np.any((starts <= start) & (ends >= end))
+    if clipped:
         motion['notes'].append(f"window clipped to {window[0]:.3f} to "
                                f"{window[-1]:.3f} s; {span}")
-    return inside, window - window[0], float(window[0])
+    return inside, window - window[0], float(window[0]), clipped
 
 
 def _curve_text(model):
@@ -393,21 +418,20 @@ class SuspensionSession(object):
                 'drive_split': data.get('drive_split'),
                 'assumptions': list(data.get('assumptions', []))}
 
-    #: The vehicle setup fields of the Vehicle tab (per axle).
-    VEHICLE_FIELDS = ('spring_rate', 'arb_rate', 'ride_height',
-                      'damper_bump', 'damper_rebound', 'bump_clicks',
-                      'rebound_clicks')
+    def _setup(self, vm):
+        return {axle: self.engine.tuning.baseline(getattr(vm, axle))
+                for axle in AXLES}
 
     def vehicle_setup(self, stem):
-        """``{"front": setup, "rear": setup}`` of a bundled vehicle (the
-        fields of :attr:`VEHICLE_FIELDS` the corners have)."""
+        """The adjustable fields of each axle, with any vehicle edits."""
+        return self._setup(self._vehicle(stem, None))
+
+    def setup_controls(self, stem):
+        """Return the baseline and each damper's measured click range."""
         vm = self._vehicle(stem, None)
-        out = {}
-        for axle_name, model in (("front", vm.front), ("rear", vm.rear)):
-            base = self.engine.tuning.baseline(model)
-            out[axle_name] = {k: base[k] for k in self.VEHICLE_FIELDS
-                              if k in base}
-        return out
+        ranges = {axle: self.engine.tuning.click_range(getattr(vm, axle))
+                  for axle in AXLES}
+        return self._setup(vm), ranges
 
     def _vehicle_file(self, stem):
         path = Path(stem)
@@ -464,16 +488,19 @@ class SuspensionSession(object):
             return self.axle_file(stem, part)
         return os.path.abspath(str(self._vehicle_file(stem)))
 
-    def _vehicle(self, stem, setups, parts=None):
+    def model_data(self, stem):
+        """The vehicle and both resolved corners, including unsaved edits."""
         raw = self.vehicle_data(stem)
         for axle in AXLES:
             raw[axle] = self.axle_data(stem, axle)
+        return raw
+
+    def _vehicle(self, stem, setups, parts=None):
+        raw = self.model_data(stem)
         raw.update(parts or {})
         vm = self.engine.car.VehicleModel(
             raw, base_dir=self._vehicle_file(stem).parent)
-        setups = setups or {}
-        return vm.with_setup(front=setups.get('front'),
-                             rear=setups.get('rear'))
+        return vm.with_setup(**(setups or {}))
 
     #: The vehicle file keys the tree edits, with their units.
     VEHICLE_KEYS = ('sprung_mass', 'front_fraction', 'cg_height',
@@ -774,17 +801,17 @@ class SuspensionSession(object):
         out.update({'completed': True, 'message': ''})
         return out
 
+    DEFAULT_BRAKE_BIAS = 0.65
     #: Drive layouts of the Vehicle tab: (label, front share).
     DRIVES = (('rear drive', 0.0), ('front drive', 1.0),
               ('all-wheel drive 40 / 60', 0.4))
 
-    def _track(self, log):
-        """The GPS path of a read log for the map (see :meth:`log_track`),
-        or None for a log without a GPS position."""
+    def _tracks(self, log):
+        """Return the positions for lap overlays and the reduced 3D map."""
         try:
             track = self.engine.racechrono.gps_track(log)
         except self.engine.racechrono.MissingPosition:
-            return None
+            return None, None
         along = np.concatenate([[0.0], np.cumsum(np.hypot(
             np.diff(track['x']), np.diff(track['y'])))])
         step = np.floor(along / TRACK_SPACING)
@@ -796,7 +823,46 @@ class SuspensionSession(object):
         if track['z'] is not None:
             height = smooth_height(along[keep], track['z'][keep])
             out['z'] = height - height.min()
-        return out
+        return track, out
+
+    def _read_csv(self, path):
+        revision = log_revision(path)
+        log = self.engine.racechrono.read_csv(path)
+        if revision != log_revision(path):
+            raise ValueError("the log changed while being read")
+        return log, revision
+
+    def read_log(self, path):
+        """Read driver channels and, independently, the optional GPS map.
+
+        A successful read needs neither a selected vehicle nor a replay.
+        ``driver`` holds :func:`racechrono.driver_channels`, ``gps`` the
+        positions of :func:`racechrono.gps_track` or None, and ``track``
+        the map of :meth:`log_track`, including any reason it is absent.
+        """
+        self.warnings = []
+        try:
+            log, revision = self._read_csv(path)
+            driver = self.engine.racechrono.driver_channels(log)
+        except (OSError, ValueError) as exc:
+            self.warnings.append(self._entry(
+                'error', 'vehicle', None, f"the log is not read: {exc}"))
+            return {'completed': False, 'message': str(exc)}
+        try:
+            gps, track = self._tracks(log)
+            message = "the log has no GPS position"
+        except ValueError as exc:
+            gps, track, message = None, None, str(exc)
+            driver['notes'].append(f"No map: {message}")
+        if track is None:
+            track = {'completed': False, 'message': message,
+                     'laps': driver['laps']}
+        else:
+            track.update(completed=True, message='',
+                         path=os.path.abspath(str(path)))
+        return {'completed': True, 'message': '', 'driver': driver,
+                'revision': revision, 'gps': gps,
+                'track': track, 'path': os.path.abspath(str(path))}
 
     def log_track(self, path):
         """The GPS path of a RaceChrono log on a flat map
@@ -811,23 +877,12 @@ class SuspensionSession(object):
             spans in seconds from the first timestamp of the log, or an
             empty list if no laps are available)
         """
-        self.warnings = []
-        try:
-            track = self._track(self.engine.racechrono.read_csv(path))
-        except Exception as exc:
-            self.warnings.append(self._entry(
-                'error', 'vehicle', None, f"the log is not read: {exc}"))
-            return {'completed': False, 'message': str(exc)}
-        if track is None:
-            return {'completed': False,
-                    'message': "the log has no GPS position"}
-        track.update({'completed': True, 'message': '',
-                      'path': os.path.abspath(str(path))})
-        return track
+        out = self.read_log(path)
+        return out.get('track', out)
 
     def run_log_replay(self, stem, path, start=0.0, length=60.0,
                        gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
-                       brake_bias=0.6, drive_split=0.0, setups=None,
+                       brake_bias=None, drive_split=None, setups=None,
                        rigid_tire=False):
         """Replay the accelerations of a RaceChrono log on a vehicle
         (:func:`suspension.replay.acceleration_replay`) and compare the body
@@ -835,15 +890,18 @@ class SuspensionSession(object):
 
         :param start: the start of the window (s from the first sample)
         :param length: the length of the window (s)
-        :param rigid_tire: leave the tire deflection out (the suspension
-            alone carries the body motion)
+        :param brake_bias: front brake share (vehicle value or 0.65)
+        :param drive_split: front drive share (vehicle value or 0)
+        :param setups: setup fields keyed by ``front`` or ``rear``
+        :param rigid_tire: multiply tire stiffness and damping by
+            :data:`suspension.replay.RIGID_TIRE`
         :return: dict with ``completed`` (also true for a plottable partial
             run with a ``stop_reason``), ``message``, the run, ``start``
             (first replayed sample in seconds from log start), ``log_time``
             (s from the window start), ``measured`` (``{name: rad/s}``),
             ``logged`` (``{name: samples}`` of the ``speed``, m/s, the
-            ``yaw_rate``, rad/s, and the ``steering_wheel``, rad, the log
-            has, at ``log_time``),
+            ``yaw_rate`` (rad/s), ``steering_wheel`` (rad), pedal positions
+            (%), pressure (Pa), gear and rpm, when present at ``log_time``),
             ``comparison`` (``{name: dict}`` of
             :func:`suspension.replay.compare`), ``notes``, ``speed``,
             ``steered`` (the front wheels follow the steering wheel angle
@@ -853,22 +911,56 @@ class SuspensionSession(object):
             for, at ``time``), and ``track`` (the GPS path of the whole
             log as :meth:`log_track` gives it, or None). ``measured`` and
             ``logged`` retain gaps as NaN and omit channels with fewer
-            than two finite samples.
+            than two finite samples. ``inputs`` records the resolved model,
+            setup, options and requested window. ``clipped`` means the
+            window extended beyond the supported input range. ``replay_input``
+            retains the driving samples before solver resampling or a stop.
         """
         rc = self.engine.racechrono
         rp = self.engine.replay
         self.warnings = []
         try:
-            log = rc.read_csv(path)
+            log, revision = self._read_csv(path)
             motion = rc.vehicle_motion(log, tuple(gyro_axes),
                                        tuple(gyro_signs))
-            track = self._track(log)
+            recorded = rc.driver_channels(log)
+            try:
+                track = self._tracks(log)[1]
+            except ValueError as exc:
+                motion['notes'].append(f"No map: {exc}")
+                track = None
             vm = self._vehicle(stem, setups)
             steer = 'steering_wheel' in motion and vm.steer_ratio is not None
-            inside, tw, start = _replay_window(
+
+            def share(key, value, default):
+                if value is None:
+                    value = vm.raw.get(key)
+                return default if value is None else float(value)
+
+            brake_bias = share('brake_bias', brake_bias,
+                               self.DEFAULT_BRAKE_BIAS)
+            drive_split = share('drive_split', drive_split, self.DRIVES[0][1])
+            inputs = {
+                'model': vm.raw, 'setups': self._setup(vm),
+                'options': {'brake_bias': brake_bias,
+                            'drive_split': drive_split,
+                            'rigid_tire': bool(rigid_tire)},
+                'window': (float(start), float(length)),
+                'gyro_axes': tuple(gyro_axes), 'gyro_signs': tuple(gyro_signs),
+                'sources': motion['sources'], 'mu': vm.mu,
+                'tire_factor': rp.RIGID_TIRE if rigid_tire else 1.,
+            }
+            inside, tw, start, clipped = _replay_window(
                 motion, float(start), float(length), steer, rc.MAX_GAP)
-            speed = (float(np.mean(motion['speed'][inside]))
-                     if 'speed' in motion else 20.0)
+            driver = {'time': tw, 'ax': motion['ax'][inside],
+                      'ay': motion['ay'][inside]}
+            if 'speed' in motion:
+                driver['speed_samples'] = motion['speed'][inside]
+                speed = float(np.mean(driver['speed_samples']))
+            else:
+                speed = 20.0
+                motion['notes'].append("no speed: assuming 20 m/s")
+            driver['speed'] = speed
             # The front wheels steer as logged when the log has the
             # steering wheel angle and the vehicle its steering ratio.
             rack, wheel, steering = None, None, "the log has no steering angle"
@@ -881,14 +973,23 @@ class SuspensionSession(object):
                     gain = self.engine.car.kinematic_steer(
                         self.engine.mbs, vm, STEER_GAIN_RACK) \
                         / STEER_GAIN_RACK
-                    wheel = motion['steering_wheel'][inside] / vm.steer_ratio
+                    driver['steering_wheel'] = motion['steering_wheel'][inside]
+                    wheel = driver['steering_wheel'] / vm.steer_ratio
                     rack = wheel / gain
                     steering = None
             run = rp.acceleration_replay(
-                self.engine.mbs, vm, tw, motion['ax'][inside],
-                motion['ay'][inside], brake_bias=float(brake_bias),
-                drive_split=float(drive_split), speed=speed, record_dt=0.01,
-                rack=rack, rigid_tire=bool(rigid_tire))
+                self.engine.mbs, vm, tw, driver['ax'], driver['ay'],
+                speed=speed, record_dt=0.01, rack=rack, **inputs['options'])
+            yaw_note = None
+            if 'yaw_stiffness' in run:
+                inputs['yaw_stiffness'] = run['yaw_stiffness']
+                if 'yaw_moment' in run and len(run['yaw_moment']):
+                    peak = float(np.max(np.abs(run['yaw_moment'])))
+                    yaw_note = (
+                        "Replay rig restrains yaw: stiffness "
+                        f"{run['yaw_stiffness']:.3g} N m/rad, peak absolute "
+                        f"fixture reaction moment {peak:.3g} N m "
+                        "(not measured).")
             if run.get('grip_warning'):
                 self.warnings.append(self._entry(
                     'warning', 'vehicle', None, f"log: {run['grip_warning']}"))
@@ -899,10 +1000,19 @@ class SuspensionSession(object):
                 motion['notes'].append(
                     f"partial replay through {run['time'][-1]:.3f} s: "
                     f"{run['stop_reason']}")
+            if run.get('lift_time') is not None:
+                motion['notes'].append(
+                    f"At {run['lift_time']:.3f} s from replay start, a "
+                    "simulated wheel reaches zero normal load, but prescribed "
+                    "longitudinal force split and lateral damping remain "
+                    "applied. Real wheel lift cannot be inferred.")
             angle = (np.zeros_like(run['time']) if wheel is None else
                      np.interp(run['time'], tw, wheel))
-            count = np.searchsorted(tw, run['time'][-1], side='right')
-            tw = tw[:count]
+            # Subtracting the window start can lose one log-clock ULP.
+            last = run['time'][-1]
+            end = last + np.spacing(start + last)
+            count = np.searchsorted(tw, end, side='right')
+            tw = np.minimum(tw[:count], last)
             measured, logged, comparison = {}, {}, {}
             for key in ('roll_rate', 'pitch_rate', 'speed', 'yaw_rate',
                         'steering_wheel'):
@@ -918,6 +1028,15 @@ class SuspensionSession(object):
                         run['time'], run[key], tw[good], value[good])
                 else:
                     logged[key] = value
+            raw = {key: recorded['data'][key][inside][:count]
+                   for key in (*_channels.DRIVER_LOGS, 'longitudinal_acc')
+                   if key in recorded['data']}
+            for key in _channels.DRIVER_LOGS:
+                if key in raw and np.isfinite(raw[key]).sum() >= 2:
+                    logged[key] = raw[key]
+            note = driving.brake_pressure_note(raw)
+            if note:
+                motion['notes'].append(note)
         except Exception as exc:
             self.warnings.append(self._entry(
                 'error', 'vehicle', None, f"log replay failed: {exc}"))
@@ -926,11 +1045,17 @@ class SuspensionSession(object):
             level = getattr(note, 'level', 'warning')
             self.warnings.append(self._entry(level, 'vehicle', None,
                                              f"log: {note}"))
+        if yaw_note is not None:
+            motion['notes'].append(yaw_note)
+            self.warnings.append(self._entry('info', 'vehicle', None,
+                                             f"log: {yaw_note}"))
         if steering is not None:
             self.warnings.append(self._entry(
                 'warning', 'vehicle', None,
                 f"log replay: the wheels are not steered ({steering})"))
         run.update({'completed': True, 'message': '', 'log_time': tw,
+                    'inputs': inputs, 'replay_input': driver,
+                    'revision': revision, 'clipped': clipped,
                     'steered': steering is None, 'unsteered': steering,
                     'steer_ratio': vm.steer_ratio,
                     'track': track, 'wheel_angle': angle,

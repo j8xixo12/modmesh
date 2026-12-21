@@ -19,6 +19,8 @@ import numpy as np
 __all__ = [
     'CHANNELS',
     'DEFAULT_PLOTS',
+    'DRIVER_CHANNELS',
+    'DRIVER_LOGS',
     'Channel',
     'axis_label',
     'default_plots',
@@ -30,6 +32,30 @@ DEG = 180.0 / math.pi
 GRAVITY = 9.80665
 #: The wheels in the order of the columns of the replay (``car.CORNERS``).
 WHEELS = ("FL", "FR", "RL", "RR")
+
+#: Recorded channels, their display unit and the factor from the reader.
+DRIVER_CHANNELS = {
+    'speed': ("Speed", "km/h", 3.6),
+    'brake_pos': ("Brake pedal", "%", 1.0),
+    'accelerator_pos': ("Accelerator pedal", "%", 1.0),
+    'throttle_pos': ("Throttle position", "%", 1.0),
+    'brake_pressure': ("Brake pressure", "kPa", 1.e-3),
+    'steering': ("Steering wheel", "deg", DEG),
+    'longitudinal_acc': ("Longitudinal", "g", 1.0 / GRAVITY),
+    'lateral_acc': ("Lateral", "g", 1.0 / GRAVITY),
+    'z_rate': ("Yaw / device Z", "deg/s", DEG),
+    'clutch_pos': ("Clutch", "%", 1.0),
+    'gear': ("Gear", "number", 1.0),
+    'rpm': ("Engine speed", "rpm", 1.0),
+    **{f'wheel_speed_{wheel.lower()}': (f"Wheel {wheel}", "km/h", 3.6)
+       for wheel in WHEELS},
+    'distance_traveled': ("Log distance", "m", 1.0),
+    'accuracy': ("GPS accuracy", "m", 1.0),
+    'gps_rate': ("GPS update rate", "Hz", 1.0),
+}
+
+DRIVER_LOGS = ('accelerator_pos', 'throttle_pos', 'brake_pos',
+               'brake_pressure', 'clutch_pos', 'gear', 'rpm')
 
 #: The samples of one channel.  ``time`` (s of the replay) and ``values``
 #: (in ``unit``) have one length; ``logged``: measured by the log, not
@@ -73,8 +99,8 @@ def _catalog():
          _model('roll_rate', DEG)),
         ('pitch_rate', "Body", "pitch rate, model", "deg/s",
          _model('pitch_rate', DEG)),
-        ('ax', "Acceleration", "a_x", "g", _model('ax', 1.0 / GRAVITY)),
-        ('ay', "Acceleration", "a_y", "g", _model('ay', 1.0 / GRAVITY)),
+        ('ax', "Input", "a_x input", "g", _model('ax', 1.0 / GRAVITY)),
+        ('ay', "Input", "a_y input", "g", _model('ay', 1.0 / GRAVITY)),
         ('wheel_angle', "Steering", "front wheels", "deg",
          _model('wheel_angle', DEG)),
         ('rack', "Steering", "rack", "mm", _model('rack', 1e3)),
@@ -98,6 +124,10 @@ def _catalog():
         ('steering_wheel_log', "Log", "steering wheel, log", "deg",
          _logged('logged', 'steering_wheel', DEG)),
     ]
+    for key in DRIVER_LOGS:
+        name, unit, scale = DRIVER_CHANNELS[key]
+        rows.append((key + '_log', "Driver", name, unit,
+                     _logged('logged', key, scale)))
     return tuple(rows)
 
 
@@ -148,7 +178,7 @@ def replay_channels(out):
         channels[key] = Channel(
             key, group, f"{name} [{unit}]",
             unit, np.asarray(data[0], dtype='float64'), data[1],
-            'Log' == group)
+            group in ('Log', 'Driver'))
     return channels
 
 

@@ -8,6 +8,7 @@ of the vehicle data and of the corner of each axle, and the analyses.
 The engine is a build option, so these tests skip where it is not built.
 """
 
+import csv
 import json
 import math
 import os
@@ -18,7 +19,9 @@ from unittest import mock
 
 import numpy as np
 
+from solvcon.apps import suspension
 from solvcon.apps.suspension import _engine, _jobs, _scene, _session
+from solvcon.multibody.suspension import replay
 
 try:
     ENGINE = _engine.load()
@@ -359,6 +362,145 @@ class LogReplayTC(unittest.TestCase):
     DATA = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir,
                         'data', 'multibody', 'racechrono_synthetic')
 
+    def test_oversized_csv_field_is_a_read_error(self):
+        sess = suspension.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'oversized.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),speed (m/s)\n0,")
+                fobj.write("9" * (csv.field_size_limit() + 1))
+            result = sess.read_log(path)
+        self.assertFalse(result['completed'])
+        self.assertIn("CSV", result['message'])
+        self.assertEqual(['error'], [w['level'] for w in sess.warnings])
+
+    def test_driver_data_without_positions_or_replay(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'pedals.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),lap_number,brake_pos (%),speed (km/h)\n"
+                           "0,1,0,36\n1,1,80,18\n2,2,0,36\n3,2,10,54\n")
+            result = sess.read_log(path)
+            failed = sess.run_log_replay('road_car', path)
+        self.assertTrue(result['completed'])
+        self.assertFalse(result['track']['completed'])
+        self.assertEqual([(1, 0., 1.), (2, 2., 3.)], result['track']['laps'])
+        self.assertFalse(failed['completed'])
+        self.assertIn("no lateral acceleration", failed['message'])
+        np.testing.assert_equal(result['driver']['data']['speed'],
+                                [10., 5., 10., 15.])
+
+    def test_unknown_setup_axle_does_not_replay_the_baseline(self):
+        sess = suspension.SuspensionSession(ENGINE)
+        path = os.path.join(self.DATA, 'session_v3.csv')
+        out = sess.run_log_replay('coilover_car', path, 0., .2,
+                                  setups={'frnot': {'spring_rate': 50.}})
+        self.assertFalse(out['completed'])
+        self.assertIn('frnot', out['message'])
+
+    def test_replay_includes_the_last_sample_of_the_selected_lap(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'lap.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,lateral_acc (m/s^2)\n'
+                           '0,1,0\n0.0046,2,0\n0.05,2,1\n0.105,2,2\n'
+                           '0.106,3,3\n')
+            _, start, end = sess.read_log(path)['driver']['laps'][0]
+            out = sess.run_log_replay('road_car', path, start, end - start)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertFalse(out['clipped'])
+        np.testing.assert_equal(out['replay_input']['ay'], [0., 1., 2.])
+
+    def test_custom_replay_keeps_both_unix_time_boundaries(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'unix.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('timestamp,lateral_acc,brake_pos\n'
+                           'unix time,m/s^2,%\n'
+                           '1700000000,0,0\n1700000093.2999999,1,10\n'
+                           '1700000093.3,2,20\n1700000093.329,3,30\n'
+                           '1700000093.4,4,40\n1700000093.4000001,5,50\n')
+            out = sess.run_log_replay('road_car', path, 93.3, .1)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertFalse(out['clipped'])
+        self.assertEqual(93.3, out['start'])
+        np.testing.assert_equal(out['replay_input']['ay'], [2., 3., 4.])
+        np.testing.assert_equal(out['logged']['brake_pos'], [20., 30., 40.])
+        self.assertEqual(.1, out['time'][-1])
+
+    def test_sampling_limits_on_the_log_clock(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'clock.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lateral_acc (m/s^2)\n'
+                           '0,0\n1.22,0\n2.22,0\n3.2200001,0\n'
+                           '65536,0\n65536.01,0\n')
+            for start, length in ((1.22, 1.), (65536., .01)):
+                with self.subTest(start=start):
+                    out = sess.run_log_replay('road_car', path, start, length)
+                    self.assertTrue(out['completed'], out['message'])
+                    self.assertFalse(out['clipped'])
+                    self.assertEqual(length, out['time'][-1])
+            gap = sess.run_log_replay('road_car', path, 2.22, 1.0000001)
+            self.assertFalse(gap['completed'])
+            self.assertIn('gap in replay inputs', gap['message'])
+
+    def test_replay_uses_the_vehicle_shares_unless_overridden(self):
+        sess = _session.SuspensionSession(ENGINE)
+        path = os.path.join(self.DATA, 'session_v3.csv')
+        data = sess.model_data('road_car')
+        data.update(brake_bias=.5487654, drive_split=.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            vehicle = os.path.join(tmp, 'car.json')
+            with open(vehicle, 'w') as fobj:
+                json.dump(data, fobj)
+            default = sess.run_log_replay('road_car', path, 0, .2)
+            saved = sess.run_log_replay(vehicle, path, 0, .2)
+            override = sess.run_log_replay(vehicle, path, 0, .2,
+                                           brake_bias=0., drive_split=0.)
+        for out, brake, drive in ((saved, .5487654, .2), (override, 0., 0.),
+                                  (default, .65, 0.)):
+            self.assertTrue(out['completed'], out['message'])
+            self.assertEqual(brake, out['inputs']['options']['brake_bias'])
+            self.assertEqual(drive, out['inputs']['options']['drive_split'])
+
+    def test_window_ending_or_starting_in_a_time_gap_is_clipped(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gap.csv')
+            with open(path, 'w') as fobj:
+                fobj.write("time (s),lateral_acc (G)\n"
+                           "0,0\n0.1,0\n0.2,0\n5,0\n5.1,0\n5.2,0\n")
+            for start, length, clipped in (
+                    (0., 3., True), (2., 3.2, True),
+                    (0., .2, False), (5., .2, False), (.01, .19, False)):
+                with self.subTest(start=start, length=length):
+                    out = sess.run_log_replay('road_car', path, start, length)
+                    self.assertTrue(out['completed'], out['message'])
+                    self.assertEqual(clipped, out['clipped'])
+
+    def test_clipped_window_and_sparse_pedals_are_diagnostic_only(self):
+        sess = _session.SuspensionSession(ENGINE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'short.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lateral_acc (G),longitudinal_acc (G),'
+                           'brake_pos (%),brake_pressure (bar),gear\n'
+                           '0,0,0,0,0,3\n0.1,0,-0.7,40,0,3\n'
+                           '0.2,0,-0.7,,,\n0.3,0,-0.7,60,2,2\n')
+            out = sess.run_log_replay('road_car', path, 0., 1.)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertTrue(out['clipped'])
+        self.assertFalse(out['stop_reason'])
+        self.assertTrue(any('zero in 1/2' in s for s in out['notes']))
+        np.testing.assert_equal(out['logged']['gear'], [3, 3, np.nan, 2])
+        np.testing.assert_equal(out['logged']['brake_pressure'],
+                                [0, 0, np.nan, 200000])
+
     def test_delayed_can_and_partial_run(self):
         sess = _session.SuspensionSession(ENGINE)
         with tempfile.TemporaryDirectory() as tmp:
@@ -380,12 +522,16 @@ class LogReplayTC(unittest.TestCase):
                 'grip_warning': 'demand exceeds tire grip at 0.090 s',
                 'roll_rate': np.zeros(2, dtype='float64'),
             }
-            with mock.patch.object(ENGINE.replay, 'acceleration_replay',
+            with mock.patch.object(replay, 'acceleration_replay',
                                    return_value=partial):
                 out = sess.run_log_replay('road_car', path, 0, 11)
         self.assertTrue(out['completed'], out['message'])
         self.assertEqual(10.492, out['start'])
         self.assertEqual(.1, out['lift_time'])
+        np.testing.assert_allclose(out['replay_input']['time'], [0., .1, .2])
+        self.assertEqual((0., 11.), out['inputs']['window'])
+        self.assertNotIn('yaw_stiffness', out['inputs'])
+        self.assertFalse(any('restrains yaw' in note for note in out['notes']))
         self.assertEqual(0., out['track']['time'][0])
         np.testing.assert_allclose(out['log_time'], [0, .1])
         np.testing.assert_equal(out['logged']['speed'], [20, 20])
@@ -399,6 +545,39 @@ class LogReplayTC(unittest.TestCase):
         self.assertIn('partial replay through 0.150 s: diverged at 0.157 s',
                       messages)
         self.assertEqual(1, messages.count(out['grip_warning']))
+        lift = [note for note in out['notes']
+                if 'Real wheel lift cannot be inferred' in note]
+        self.assertEqual(1, len(lift))
+        self.assertIn('0.100 s from replay start', lift[0])
+        self.assertEqual(1, messages.count(lift[0]))
+
+    def test_wheel_unload_at_start_and_no_unload(self):
+        sess = _session.SuspensionSession(ENGINE)
+        path = os.path.join(self.DATA, 'session_v3.csv')
+        for onset in (0., None):
+            with self.subTest(onset=onset):
+                run = {'time': np.array([0., .1], dtype='float64'),
+                       'lift_time': onset,
+                       'roll_rate': np.zeros(2, dtype='float64'),
+                       'pitch_rate': np.zeros(2, dtype='float64')}
+                with mock.patch.object(replay, 'acceleration_replay',
+                                       return_value=run):
+                    out = sess.run_log_replay('road_car', path, 0., .2)
+                self.assertTrue(out['completed'], out['message'])
+                notes = [note for note in out['notes']
+                         if 'Real wheel lift cannot be inferred' in note]
+                warnings = [w for w in sess.warnings
+                            if 'Real wheel lift cannot be inferred'
+                            in w['message']]
+                self.assertEqual(int(onset is not None), len(notes))
+                self.assertEqual(len(notes), len(warnings))
+                if notes:
+                    self.assertIn('0.000 s from replay start', notes[0])
+                    self.assertIn('zero normal load', notes[0])
+                    self.assertIn('longitudinal force split', notes[0])
+                    self.assertIn('lateral damping', notes[0])
+                    self.assertEqual('warning', warnings[0]['level'])
+                    self.assertIn(notes[0], warnings[0]['message'])
 
     def test_optional_gaps_keep_log_time(self):
         sess = _session.SuspensionSession(ENGINE)
@@ -409,7 +588,7 @@ class LogReplayTC(unittest.TestCase):
                            "gyro_z (rad/s)\n0,0,,\n0.1,0,1,3\n0.2,0,2,4\n")
             run = {'time': np.array([0., .21], dtype='float64'),
                    'roll_rate': np.zeros(2, dtype='float64')}
-            with mock.patch.object(ENGINE.replay, 'acceleration_replay',
+            with mock.patch.object(replay, 'acceleration_replay',
                                    return_value=run):
                 out = sess.run_log_replay('road_car', path, 0, 1)
         self.assertTrue(out['completed'], out['message'])
@@ -511,6 +690,28 @@ class SteeredReplayTC(unittest.TestCase):
             angles.append(math.atan2(forward[1], forward[0]))
         return 0.5 * sum(angles)
 
+    def test_start_in_a_turn_under_braking(self):
+        with open(self.log, 'w') as fobj:
+            fobj.write("time (s),speed (m/s),lateral_acc (m/s^2),"
+                       "longitudinal_acc (m/s^2),steering_angle (deg)\n"
+                       "0,22,0,0,0\n79.9,21,0,0,0\n"
+                       "80,20,-7,-3,-45\n80.1,19.7,-7,-3,-45\n"
+                       "80.2,19.4,-7,-3,-45\n")
+        out = self.sess.run_log_replay(self.stem, self.log, 80., .2)
+        self.assertTrue(out['completed'], out['message'])
+        self.assertTrue(out['steered'])
+        self.assertFalse(out['clipped'])
+        self.assertFalse(out['stop_reason'])
+        self.assertEqual(80., out['start'])
+        self.assertEqual(0., out['time'][0])
+        self.assertAlmostEqual(.2, out['time'][-1])
+        np.testing.assert_allclose(out['ay'], -7.)
+        np.testing.assert_allclose(out['ax'], -3.)
+        np.testing.assert_allclose(np.degrees(out['wheel_angle']), -3.)
+        self.assertLess(out['roll0'], 0.)
+        self.assertGreater(out['pitch0'], 0.)
+        self.assertGreater(out['loads'][0, 0], out['loads'][0, 1])
+
     def test_front_wheels_turn_by_the_steering_ratio(self):
         out = self.sess.run_log_replay(self.stem, self.log, 0.0, 2.0)
         self.assertTrue(out['completed'], out['message'])
@@ -530,6 +731,23 @@ class SteeredReplayTC(unittest.TestCase):
         # The wheels of the model are where the steering wheel puts them,
         # at every frame: no lag and no overshoot of the rack.
         np.testing.assert_allclose(want, got, atol=0.01)
+
+    def test_yaw_fixture_assumption_is_reported(self):
+        out = self.sess.run_log_replay(self.stem, self.log, 0.0, 0.5)
+        self.assertTrue(out['completed'], out['message'])
+        stiffness = out['yaw_stiffness']
+        peak = float(np.max(np.abs(out['yaw_moment'])))
+        self.assertEqual(stiffness, out['inputs']['yaw_stiffness'])
+        notes = [note for note in out['notes'] if 'restrains yaw' in note]
+        self.assertEqual(1, len(notes))
+        self.assertIn(f"{stiffness:.3g} N m/rad", notes[0])
+        self.assertIn(f"{peak:.3g} N m", notes[0])
+        self.assertIn("fixture reaction", notes[0])
+        self.assertIn("not measured", notes[0])
+        messages = [w for w in self.sess.warnings
+                    if notes[0] in w['message']]
+        self.assertEqual(1, len(messages))
+        self.assertEqual('info', messages[0]['level'])
 
     def test_a_vehicle_without_the_ratio_is_not_steered(self):
         sess = self.sess
@@ -561,8 +779,8 @@ class SteeredReplayTC(unittest.TestCase):
 class EngineTC(unittest.TestCase):
 
     def test_a_build_without_the_engine_is_reported(self):
-        from unittest import mock
         import solvcon.multibody
+
         with mock.patch.object(solvcon.multibody, 'HAS_MULTIBODY', False):
             with self.assertRaisesRegex(_engine.EngineUnavailable,
                                         "HAS_MULTIBODY is false"):

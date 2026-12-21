@@ -28,6 +28,10 @@ COLORS = {
     'wheel_angle': (40, 130, 70), 'steering_wheel': (120, 60, 170),
     'yaw_rate': (40, 130, 70), 'speed': (20, 130, 150),
     'heave': (190, 40, 60), 'rack': (20, 130, 150),
+    'accelerator_pos': (40, 130, 70), 'throttle_pos': (20, 130, 150),
+    'brake_pos': (190, 40, 60),
+    'brake_pressure': _plots.PREVIOUS_COLOR, 'clutch_pos': (120, 60, 170),
+    'gear': _plots.CURRENT_COLOR, 'rpm': (20, 130, 150),
 }
 for wheel, color in zip(_channels.WHEELS, (
         _plots.CURRENT_COLOR, _plots.PREVIOUS_COLOR,
@@ -198,9 +202,10 @@ class ChannelPlot(QFrame):
             line = "- - -" if channel.logged else "&#9473;&#9473;"
             entries.append(f'<span style="color:{ink}">{line} '
                            f'{channel.label}</span>')
+        self.plot.set_markers([c.label for c in shown if c.key == 'gear_log'])
         self.plot.set_curves(curves)
         if self.plot.lift_time is not None:
-            entries.append(f"First wheel lift: {self.plot.lift_time:.2f} s")
+            entries.append(f"Model wheel lift: {self.plot.lift_time:.2f} s")
         self.legend.setText(" &nbsp; ".join(entries))
         self.legend.setVisible(bool(entries))
 
