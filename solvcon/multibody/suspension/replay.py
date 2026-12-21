@@ -47,7 +47,7 @@ import math
 
 import numpy as np
 
-from . import car
+from . import car, dampers
 from .metrics import rot
 
 __all__ = [
@@ -127,6 +127,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         ``roll_rate`` and ``pitch_rate`` (rad/s about the chassis x and
         y), ``travel`` (m, (n, 4) wheel travel to the body from the start,
         + bump, :data:`car.CORNERS` order), ``loads`` (N, (n, 4)),
+        ``dampers`` (see :func:`dampers.metrics`),
         ``support`` (horizontal support force magnitude, N), ``yaw_moment``
         (rig torque on the chassis about global z, N m, including damping),
         ``yaw_stiffness`` (N m/rad),
@@ -192,10 +193,17 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         table = [float(v) for v in rack] + [float(rack[-1])]
         steer = (mbs.DriveFunction.spline(stamps, table),
                  mbs.DriveFunction.spline(stamps, [-v for v in table]))
+    # CurveDamper exposes the solver state. Its end segments extrapolate,
+    # so these two points give exactly c*v at every speed in both directions.
+    elements = models.copy()
+    for name, model in models.items():
+        if model.damper_curve is None:
+            elements[name] = copy.copy(model)
+            elements[name].damper_curve = ([0., 1.], [0., model.spring_c])
     s, h = car.build(mbs, vm, 0.0, gravity,
                      side_forces={name: 0.0 for name in car.CORNERS},
                      steer_func=steer,
-                     dt=dt, models=models, support=stiffness,
+                     dt=dt, models=elements, support=stiffness,
                      support_damping=damping,
                      patch_support=patch_support(vm, speed))
     uprights = {h["corners"][name].nums["upright"]: name
@@ -287,7 +295,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     rec = {"time": [], "ax": [], "ay": [], "rack": [], "roll": [],
            "pitch": [], "heave": [], "roll_rate": [], "pitch_rate": [],
            "travel": [], "loads": [], "support": [], "yaw_moment": []}
-    poses, pose_times = [], []
+    poses, pose_times, states = [], [], []
     last_record_pose = None
     # At 2 ms per step, 1e-8 of a step covers the rounding of a duration
     # obtained by subtracting two log timestamps up to 100000 s.
@@ -338,6 +346,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             rec["pitch_rate"].append(float(w[1]))
             rec["travel"].append(corner_offsets(pos, quat) - travel0)
             rec["loads"].append(fz)
+            states.append(dampers.sample(mbs, h))
             sup = mbs.get_force_element_loads(h["chassis_support"])
             rec["support"].append(float(np.linalg.norm(
                 np.asarray(sup["force_j"])[:2])))
@@ -358,6 +367,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         poses.append(last_record_pose)
         pose_times.append(rec["time"][-1])
     out: dict = {k: np.array(v, dtype='float64') for k, v in rec.items()}
+    out["dampers"] = dampers.metrics(out["time"], out["loads"], states)
     out["yaw_stiffness"] = stiffness[1]
     out["expected_records"] = steps // every + 1
     out["lift_time"] = lift_time

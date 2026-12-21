@@ -34,7 +34,7 @@ import sys
 
 import numpy as np
 
-from ...multibody.suspension import driving, racechrono
+from ...multibody.suspension import dampers, driving, racechrono
 from . import _channels
 
 __all__ = [
@@ -1012,6 +1012,8 @@ class SuspensionSession(object):
             last = run['time'][-1]
             end = last + np.spacing(start + last)
             count = np.searchsorted(tw, end, side='right')
+            run['measured_travel'] = dampers.measured_travel(
+                log, inside, count)
             tw = np.minimum(tw[:count], last)
             measured, logged, comparison = {}, {}, {}
             for key in ('roll_rate', 'pitch_rate', 'speed', 'yaw_rate',
