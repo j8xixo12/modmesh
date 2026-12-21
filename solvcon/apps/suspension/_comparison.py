@@ -2,7 +2,7 @@
 # BSD 3-Clause License, see COPYING
 
 
-"""Lap comparisons from the driving log."""
+"""Lap comparisons from the log and setup comparisons from MBS replays."""
 
 import collections
 import os
@@ -15,6 +15,7 @@ from . import _channels, _plots
 
 __all__ = [
     'DrivingPage',
+    'SetupComparison',
     'lap_choices',
 ]
 
@@ -393,5 +394,169 @@ class DrivingPage(_Comparison):
                          "Check pit and traffic laps.")
         lines.extend(self.driver['notes'])
         self.details.setPlainText("\n".join(lines))
+
+
+def _settings_changes(a, b, fields):
+    lines = []
+    for axle, left in a['setups'].items():
+        right = b['setups'][axle]
+        for key in fields:
+            if left.get(key) == right.get(key):
+                continue
+            label, unit = fields[key][:2]
+            old = f"{left[key]:g}" if key in left else "n/a"
+            new = f"{right[key]:g}" if key in right else "n/a"
+            lines.append(f"{axle} {label}: {old} -> {new}{unit}")
+    for key, value in a['options'].items():
+        other = b['options'][key]
+        if value != other:
+            lines.append(f"{key}: {value} -> {other}")
+    if a['model'] != b['model']:
+        lines.append("Vehicle model data changed as well. Check the model "
+                     "before attributing a difference to the setup.")
+    return lines or ["Same setup and vehicle data."]
+
+
+class SetupComparison(_Comparison):
+    """Keep setup and run together, and show only matched model responses."""
+
+    def __init__(self, handlers, fields):
+        super().__init__()
+        self._fields = fields
+        self._logs = QtCore.QFileSystemWatcher(self)
+        self._logs.fileChanged.connect(handlers['log_changed'])
+        self.keep, self.apply = {}, {}
+        for slot in ('A', 'B'):
+            keep = QtWidgets.QPushButton(f"Keep as {slot}")
+            keep.clicked.connect(lambda _, k=slot: handlers['keep_run'](k))
+            apply = QtWidgets.QPushButton(f"Apply {slot}")
+            apply.clicked.connect(lambda _, k=slot: handlers['apply_run'](k))
+            self.keep[slot], self.apply[slot] = keep, apply
+            self.controls.addWidget(keep)
+            self.controls.addWidget(apply)
+        self.controls.addWidget(QtWidgets.QLabel("Model response"))
+        self.controls.addWidget(self.channel, 1)
+        self.channel.currentIndexChanged.connect(self._draw)
+        self._responses = {}
+        self._notes = []
+
+    def show_runs(self, store, stem):
+        """List the saved inputs and compare the two complete runs."""
+        valid = store.can_pin(stem)
+        latest = store.get(stem)
+        paths = {latest['path']} if valid else set()
+        self._notes = []
+        self._settings = []
+        if not valid:
+            if store.stale(stem):
+                self._notes.append(f"Inputs changed: {store.describe(stem)}")
+            if latest and latest.get('stop_reason'):
+                self._notes.append(f"Partial replay: {latest['stop_reason']}")
+            elif latest and latest.get('clipped'):
+                self._notes.append("Replay window clipped. Select a window "
+                                   "within the available data.")
+            self._notes.append("Calculate motion with the current inputs to "
+                               "keep a complete replay.")
+        saved = {}
+        for slot in ('A', 'B'):
+            info = store.summary(stem, slot)
+            self.keep[slot].setEnabled(valid)
+            self.apply[slot].setEnabled(info is not None)
+            if info is None:
+                self._notes.append(f"{slot}: empty")
+                continue
+            paths.add(info['path'])
+            saved[slot] = info['inputs']
+            self._settings.extend(self._summary(slot, info))
+            self._notes.append(f"{slot}: {os.path.basename(info['path'])} "
+                               f"from {info['start']:.3f} s for "
+                               f"{info['duration']:.3f} s")
+            if info['lift_time'] is not None:
+                self._notes.append(f"{slot}: model wheel unloaded at "
+                                   f"{info['lift_time']:.3f} s")
+            if info['grip_warning']:
+                self._notes.append(f"{slot}: {info['grip_warning']}")
+            if info['unsteered']:
+                self._notes.append(f"{slot}: {info['unsteered']}")
+        watched = set(self._logs.files())
+        for path in watched - paths:
+            self._logs.removePath(path)
+        for path in paths - watched:
+            self._logs.addPath(path)
+        current = self.channel.currentData()
+        self._responses = {}
+        with QtCore.QSignalBlocker(self.channel):
+            self.channel.clear()
+            try:
+                self._responses = store.responses(stem)
+            except ValueError as exc:
+                self._clear("\n".join([*self._notes, str(exc),
+                                       "Use the same log and window.",
+                                       *self._settings]))
+                return
+            for key, (a, _, _) in self._responses.items():
+                self.channel.addItem(a.label, key)
+            index = self.channel.findData(current)
+            self.channel.setCurrentIndex(max(0, index))
+        self._notes.extend(_settings_changes(saved['A'], saved['B'],
+                                             self._fields))
+        self._draw()
+
+    def _summary(self, slot, info):
+        inputs = info['inputs']
+        options = inputs['options']
+        lines = ["", f"Setup {slot} (saved in memory)",
+                 f"Front brake share: {100 * options['brake_bias']:.9g}%",
+                 f"Front drive share: {100 * options['drive_split']:.9g}%",
+                 f"Assumed mu: {inputs['mu']:.3g}"]
+        if options['rigid_tire']:
+            lines.append("Rigid tire approximation: vertical stiffness and "
+                         f"damping x {inputs['tire_factor']:g}.")
+        for axle, values in inputs['setups'].items():
+            for key, value in values.items():
+                label, unit = self._fields[key][:2]
+                lines.append(f"{axle} {label}: {value:g}{unit}")
+        if info['steer_ratio'] is not None:
+            lines.append(f"Steering ratio: {info['steer_ratio']:g}")
+        if info['speed'] is not None:
+            source = inputs['sources'].get('speed', 'assumed')
+            lines.append(f"Support speed: {info['speed']:.2f} m/s "
+                         f"({source or 'source unknown'})")
+        for key in ('longitudinal_acc', 'lateral_acc', 'steering'):
+            if key in inputs['sources']:
+                source = inputs['sources'][key] or 'source unknown'
+                lines.append(f"{_channels.DRIVER_CHANNELS[key][0]}: {source}")
+        lines.extend(str(s) for s in inputs['model'].get('assumptions', []))
+        lines.extend(info['notes'])
+        return lines
+
+    def _draw(self):
+        key = self.channel.currentData()
+        if key is None:
+            return
+        a, b, diff = self._responses[key]
+        self.plot.set_xlabel("Time [s]")
+        self.delta.set_xlabel("Time [s]")
+        self.plot.set_title("Model")
+        self.plot.set_ylabel(a.label)
+        self.plot.set_curves([("A", a.time, a.values, COLORS[0], False),
+                              ("B", b.time, b.values, COLORS[1], True)])
+        self.delta.show()
+        self.delta.set_title("B - A")
+        self.delta.set_ylabel(a.unit)
+        self.delta.set_curves([("", diff.time, diff.values, COLORS[1], False)])
+        self._units("s", a.unit, ("B - A", a.unit))
+        lines = [("Same driving input. Model estimates only; lap time and "
+                  "grip limit unknown."), *self._notes, "", a.label]
+        for name, channel in (("A", a), ("B", b), ("B - A", diff)):
+            y = channel.values
+            lines.append(f"{name}: {y.min():+.4g} to {y.max():+.4g} "
+                         f"{channel.unit}")
+        peak = np.argmax(np.abs(diff.values))
+        lines.append(f"Largest change {diff.values[peak]:+.4g} {diff.unit} "
+                     f"at {diff.time[peak]:.3f} s.")
+        lines.append("Body angles and travel are relative to each run's "
+                     "starting equilibrium.")
+        self.details.setPlainText("\n".join([*lines, *self._settings]))
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

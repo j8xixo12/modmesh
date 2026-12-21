@@ -9,8 +9,8 @@ The app lays the vehicle out as the pilot does a domain: the 3D view in the
 MDI area, the model tree docked on the left, the properties of the picked
 item and the map of the driving log on the right, and the vehicle analyses
 with the messages below.  It reads every result from a
-:class:`~._session.SuspensionSession`, keeps the last result of each
-vehicle (:class:`~._results.ResultStore`), and moves the
+:class:`~._session.SuspensionSession`, keeps the last result and two
+saved replays per vehicle (:class:`~._results.ResultStore`), and moves the
 3D pose and the plot cursors together along a
 :class:`~._timeline.Timeline`.
 
@@ -212,6 +212,10 @@ class SuspensionApp(base.PilotFeature):
                     'vehicle_input_changed': self.on_vehicle_input_changed,
                     'log_open': self.on_log_open,
                     'log_replay': self.on_log_replay,
+                    'log_changed': self._show_stale,
+                    'keep_run': self.on_keep_run,
+                    'apply_run': self.on_apply_run,
+                    'reset_setup': self.on_reset_setup,
                     'steer_ratio': self.on_steer_ratio,
                     'vehicle_body': self.view.set_body_visible,
                     'task_changed': self.on_task_changed,
@@ -471,10 +475,62 @@ class SuspensionApp(base.PilotFeature):
     def _show_vehicle_inputs(self):
         """Lay out the setup fields and the run inputs the data of the
         picked vehicle give."""
+        if self.analysis is None or self.session is None:
+            return
         tab = self.analysis.vehicle
         stem = self.session.vehicle_stem
-        tab.show_vehicle_setup(self.session.vehicle_setup(stem))
-        tab.apply_defaults(self.session.vehicle_defaults(stem))
+        controls = self.session.setup_controls(stem)
+        defaults = self.session.vehicle_defaults(stem)
+        tab.show_vehicle_setup(*controls)
+        tab.apply_defaults(defaults)
+
+    def on_reset_setup(self):
+        """Return to the current model, including edits made in the tree."""
+        if self.analysis is None or self.session is None:
+            return
+        try:
+            self._show_vehicle_inputs()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.analysis.vehicle.status.setText(f"Setup not reset: {exc}")
+            self._show_stale()
+            return
+        self.on_vehicle_input_changed()
+
+    def on_keep_run(self, slot):
+        """Retain a complete replay with its model inputs."""
+        if self.analysis is None or self.session is None:
+            return
+        tab = self.analysis.vehicle
+        stem = self.session.vehicle_stem
+        self._show_stale()
+        if not self.results.can_pin(stem):
+            return
+        try:
+            self.results.pin(stem, slot)
+        except ValueError as exc:
+            tab.status.setText(str(exc))
+        tab.comparison.show_runs(self.results, stem)
+
+    def on_apply_run(self, slot):
+        """Restore the setup without replacing a different vehicle model."""
+        if self.analysis is None or self.session is None:
+            return
+        tab = self.analysis.vehicle
+        stem = self.session.vehicle_stem
+        saved = self.results.summary(stem, slot)
+        if saved is None:
+            return
+        try:
+            if self.session.model_data(stem) != saved['inputs']['model']:
+                raise ValueError("the vehicle model has changed")
+            tab.apply_setup(saved['inputs'])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            tab.status.setText(f"Setup {slot} not applied: {exc}")
+            return
+        self.on_vehicle_input_changed()
+        tab.tasks.setCurrentIndex(0)
+        tab.status.setText(f"Applied setup {slot} in memory. "
+                           "The current log and window are unchanged.")
 
     def _busy(self, label, text, func):
         """Run ``func`` with a wait cursor and ``text`` in ``label``; the
@@ -681,6 +737,7 @@ class SuspensionApp(base.PilotFeature):
         stem = self.session.vehicle_stem
         tab = self.analysis.vehicle
         out = self.results.get(stem)
+        comparing = tab.tasks.currentWidget() is tab.comparison
         if out is not None and 'revision' in out:
             path = os.path.abspath(tab.log_path) if tab.log_path else None
             changed = (path == out['path']
@@ -698,6 +755,8 @@ class SuspensionApp(base.PilotFeature):
                                 "changed or unreadable" if changed
                                 else "as replayed")
         tab.show_stale(self.results.describe(stem))
+        if comparing:
+            tab.comparison.show_runs(self.results, stem)
 
     # The result in sight.
 
@@ -763,6 +822,8 @@ class SuspensionApp(base.PilotFeature):
         if not replay:
             self.anim_timer.stop()
             tab.replay.stop()
+            if tab.tasks.currentWidget() is tab.comparison:
+                self._show_stale()
             self.show_vehicle_design()
             return
         if self.results.get(self.session.vehicle_stem) is not None:

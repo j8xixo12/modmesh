@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                QLabel, QPlainTextEdit, QProgressBar,
                                QPushButton,
-                               QScrollArea, QSlider, QSpinBox,
+                               QScrollArea, QSlider,
                                QTabWidget, QToolButton, QVBoxLayout,
                                QWidget)
 
@@ -45,8 +45,7 @@ __all__ = [
 FIELD_HELP = {
     'spring_rate': "coil spring rate at the spring (N/mm).  The wheel rate "
                    "is this times the motion ratio squared.  Stiffer: "
-                   "higher ride frequency, less roll and pitch, less "
-                   "mechanical grip on bumps.",
+                   "higher ride frequency, usually less roll and pitch.",
     'ride_height': "ride height change (mm, + raises the corner) of a "
                    "full-length adjustable coilover; the geometry moves "
                    "along its K&C curves.",
@@ -58,21 +57,22 @@ FIELD_HELP = {
     'damper_rebound': "damper low-speed rebound slope at the shaft "
                       "(N.s/mm); the whole rebound side scales with it.  "
                       "Controls the body rising and the wheel drop.",
-    'bump_clicks': "bump click of a damper with a measured click map; a "
-                   "click is the dyno curve of that damper at that click.",
-    'rebound_clicks': "rebound click of a damper with a measured click "
-                      "map.",
+    'bump_clicks': "Compression setting. Intermediate clicks interpolate "
+                   "between measured damper curves.",
+    'rebound_clicks': "Rebound setting. Intermediate clicks interpolate "
+                      "between measured damper curves.",
     'arb_rate': "anti-roll bar torsion rate (N m/deg of bar twist).  "
-                "Stiffer: less roll, more load transfer on that axle (the "
-                "front: more understeer).",
-    'tire_rate': "tire vertical rate (N/mm), set by the pressure.",
+                "Stiffer: usually less roll and more load transfer on "
+                "that axle.",
+    'tire_rate': "Assumed vertical stiffness (N/mm). A pressure conversion "
+                 "needs measured data for this tire.",
 }
 
 
 def _spin(lo, hi, value, suffix, decimals=1, step=1.0):
     spin = QDoubleSpinBox()
-    spin.setRange(lo, hi)
     spin.setDecimals(decimals)
+    spin.setRange(lo, hi)
     spin.setSingleStep(step)
     spin.setValue(value)
     spin.setSuffix(suffix)
@@ -435,7 +435,7 @@ class VehicleTab(QWidget):
     inputs and the timeline never leave the window.
     """
 
-    DEFAULT_BIAS_PERCENT = 65.0
+    DEFAULT_BIAS_PERCENT = 100 * _session.SuspensionSession.DEFAULT_BRAKE_BIAS
 
     def __init__(self, handlers, parent=None):
         super().__init__(parent)
@@ -503,7 +503,10 @@ class VehicleTab(QWidget):
             self.tasks.addTab(scrollable(page) if 0 == it else page, title)
         self.driving = _comparison.DrivingPage(handlers['log_open'],
                                                self._use_lap)
+        self.comparison = _comparison.SetupComparison(handlers,
+                                                      self.SETUP_FIELDS)
         self.tasks.addTab(self.driving, "Driving")
+        self.tasks.addTab(self.comparison, "Setup A/B")
         self.tasks.currentChanged.connect(handlers['task_changed'])
         setup, replay = task_layouts
         replay.setSpacing(4)
@@ -520,16 +523,17 @@ class VehicleTab(QWidget):
         self.setup_grid = QGridLayout(box)
         setup.addWidget(box)
         self.setup_spins = {}
+        self._base_values = {}
         self.bias = _spin(0.0, 100.0, self.DEFAULT_BIAS_PERCENT, " % front",
-                          decimals=1, step=1.0)
+                          decimals=3, step=1.0)
+        self._base_bias = (self.bias.value(), self.bias.value() / 100.0)
         self.drive = QComboBox()
         for label, split in _session.SuspensionSession.DRIVES:
             self.drive.addItem(label, split)
         self.rigid_tire = QCheckBox("rigid tires")
         self.rigid_tire.setToolTip(
-            "Leave the tire deflection out: the wheels stay on the road at "
-            "their radius, so the body moves on the springs, the bars, "
-            "and the linkage alone.")
+            "Approximate rigid tires by increasing their vertical stiffness "
+            "and damping. A model wheel can still unload.")
         box = QGroupBox("Vehicle options")
         row = QHBoxLayout(box)
         for label, widget in (("Brake bias", self.bias),
@@ -537,6 +541,9 @@ class VehicleTab(QWidget):
             row.addWidget(QLabel(label))
             row.addWidget(widget)
         row.addWidget(self.rigid_tire)
+        self.reset_setup = _button("Reset to vehicle",
+                                   handlers['reset_setup'])
+        row.addWidget(self.reset_setup)
         row.addStretch(1)
         setup.addWidget(box)
         setup.addStretch()
@@ -583,7 +590,7 @@ class VehicleTab(QWidget):
         self.log_run = _button(
             "Calculate motion", lambda: handlers['log_replay'](
                 self.vehicle.currentData(), self.log_path, *self._window(),
-                *self.gyro_mount(), self.bias.value() / 100.0,
+                *self.gyro_mount(), self._brake_bias(),
                 self.drive.currentData(), self.setups(),
                 self.rigid_tire.isChecked()))
         self.log_run.setProperty('primary', True)
@@ -688,17 +695,19 @@ class VehicleTab(QWidget):
 
     #: Labels and spin settings of the vehicle setup fields.
     SETUP_FIELDS = {
-        'spring_rate': ("spring rate", " N/mm", (1.0, 500.0), 5.0, 1),
-        'arb_rate': ("anti-roll bar", " N m/deg", (0.0, 500.0), 2.0, 1),
-        'ride_height': ("ride height", " mm", (-80.0, 60.0), 5.0, 1),
+        'spring_rate': ("spring rate", " N/mm", (1.0, 500.0), 5.0, 3),
+        'arb_rate': ("anti-roll bar", " N m/deg", (0.0, 500.0), 2.0, 3),
+        'ride_height': ("ride height", " mm", (-80.0, 60.0), 5.0, 3),
+        'bump_stop_gap': ("bump stop gap", " mm", (0.001, 300.0), 1.0, 3),
+        'tire_rate': ("tire vertical rate", " N/mm", (1.0, 1000.0), 5.0, 3),
         'damper_bump': ("damper bump, low speed", " N.s/mm", (0.0, 50.0),
-                        0.1, 2),
+                        0.1, 3),
         'damper_rebound': ("damper rebound, low speed", " N.s/mm",
-                           (0.0, 50.0), 0.1, 2),
+                           (0.0, 50.0), 0.1, 3),
         'bump_clicks': ("damper bump (measured map)", " clicks", (0, 64),
-                        1, 0),
+                        1, 3),
         'rebound_clicks': ("damper rebound (measured map)", " clicks",
-                           (0, 64), 1, 0),
+                           (0, 64), 1, 3),
     }
 
     def set_running(self, on):
@@ -706,6 +715,7 @@ class VehicleTab(QWidget):
         the run, so the run button waits."""
         self.cancel.setVisible(on)
         self.log_run.setEnabled(not on and bool(self.log_path))
+        self.comparison.setEnabled(not on)
 
     #: The mounts of the logging device: label, the device axes along the
     #: vehicle x, y, z, and their signs.
@@ -922,20 +932,23 @@ class VehicleTab(QWidget):
         """Show the run inputs and the notes of a vehicle file
         (:meth:`SuspensionSession.vehicle_defaults`): its brake bias, its
         drive split as the first drive layout, and its assumptions."""
-        widgets = (self.bias, self.drive)
+        widgets = (self.bias, self.drive, self.rigid_tire)
         for widget in widgets:
             widget.blockSignals(True)
         bias = defaults.get('brake_bias')
-        self.bias.setValue(self.DEFAULT_BIAS_PERCENT if bias is None
-                           else 100.0 * float(bias))
+        bias = (self.DEFAULT_BIAS_PERCENT / 100.0 if bias is None
+                else float(bias))
+        self.bias.setValue(100.0 * bias)
+        self._base_bias = (self.bias.value(), bias)
         self.drive.clear()
         split = defaults.get('drive_split')
         if split is not None:
-            self.drive.addItem(f"from the vehicle file ({100.0 * split:.0f} "
+            self.drive.addItem(f"from the vehicle file ({100.0 * split:.9g} "
                                "% front)", float(split))
         for label, value in _session.SuspensionSession.DRIVES:
             self.drive.addItem(label, value)
         self.drive.setCurrentIndex(0)
+        self.rigid_tire.setChecked(False)
         for widget in widgets:
             widget.blockSignals(False)
         notes = defaults.get('assumptions') or []
@@ -973,11 +986,12 @@ class VehicleTab(QWidget):
         else:
             self.notes_dialog.close()
 
-    def show_vehicle_setup(self, setups):
+    def show_vehicle_setup(self, setups, click_ranges):
         """Lay out the setup fields of each axle (``{"front": {...},
         "rear": {...}}``)."""
         _clear_grid(self.setup_grid)
         self.setup_spins = {}
+        self._base_values = {}
         keys = [k for k in self.SETUP_FIELDS
                 if k in setups.get('front', {}) or k in setups.get('rear',
                                                                    {})]
@@ -992,19 +1006,18 @@ class VehicleTab(QWidget):
                 if key not in setups.get(axle_name, {}):
                     continue
                 value = setups[axle_name][key]
-                if 'clicks' in unit:
-                    spin = QSpinBox()
-                    spin.setRange(int(lo), int(hi))
-                    spin.setValue(int(round(value)))
-                    spin.setSuffix(unit)
+                if key.endswith('_clicks'):
+                    lower, upper = click_ranges[axle_name]
                 else:
-                    spin = _spin(lo, hi, value, unit, decimals=decimals,
-                                 step=step)
+                    lower, upper = min(lo, value), max(hi, value)
+                spin = _spin(lower, upper, value, unit, decimals=decimals,
+                             step=step)
                 spin.setToolTip(FIELD_HELP.get(key, ""))
                 spin.valueChanged.connect(
                     lambda _: self._handlers['vehicle_input_changed']())
                 self.setup_grid.addWidget(spin, it, col)
                 self.setup_spins[(axle_name, key)] = spin
+                self._base_values[(axle_name, key)] = (spin.value(), value)
 
     def clear_results(self, note=""):
         """Take every result out of sight: the status and the plots."""
@@ -1055,7 +1068,7 @@ class VehicleTab(QWidget):
         start, length = self._window()
         out = {
             'bias': ("brake bias", self.bias.text()),
-            'drive': ("drive", self.drive.currentText()),
+            'drive': ("front drive share", self.drive.currentData()),
             'log': ("log", self.log_path or "none"),
             'log_start': ("replay start", f"{start} s"),
             'log_length': ("replay length", f"{length} s"),
@@ -1072,7 +1085,7 @@ class VehicleTab(QWidget):
     #: The input widgets :meth:`input_state` keeps, by name.  The log, its
     #: part, and the mount of the logging device are of the log, not of
     #: the vehicle: they stay as they are when another vehicle is picked.
-    STATE_WIDGETS = ('bias', 'drive')
+    STATE_WIDGETS = ('bias', 'drive', 'rigid_tire')
 
     @staticmethod
     def _state_of(widget):
@@ -1111,12 +1124,32 @@ class VehicleTab(QWidget):
             if key in self.setup_spins:
                 self._set_state_of(self.setup_spins[key], value)
 
+    def _brake_bias(self):
+        shown, exact = self._base_bias
+        value = self.bias.value()
+        return exact if value == shown else value / 100.0
+
     def setups(self):
-        """The vehicle setup the controls show."""
+        """Preserve the unrounded model value of an untouched field."""
         out = {'front': {}, 'rear': {}}
         for (axle_name, key), spin in self.setup_spins.items():
-            out[axle_name][key] = float(spin.value())
+            shown, exact = self._base_values[axle_name, key]
+            value = spin.value()
+            out[axle_name][key] = exact if value == shown else value
         return out
+
+    def apply_setup(self, inputs):
+        """Restore the retained axle and vehicle options, leaving the log."""
+        options = inputs['options']
+        drive = self.drive.findData(options['drive_split'])
+        if drive < 0:
+            raise ValueError("the drive layout is no longer available")
+        state = {'bias': 100.0 * options['brake_bias'], 'drive': drive,
+                 'rigid_tire': options['rigid_tire'], 'setups': {}}
+        for axle, setup in inputs['setups'].items():
+            for key, value in setup.items():
+                state['setups'][axle, key] = value
+        self.set_input_state(state)
 
     def show_vehicles(self, rows):
         self.vehicle.blockSignals(True)

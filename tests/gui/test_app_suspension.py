@@ -105,7 +105,7 @@ class SuspensionAppTC(_Fixture, unittest.TestCase):
         tabs = feature.analysis.findChildren(QTabWidget)
         self.assertEqual([feature.analysis.vehicle.tasks], tabs)
         self.assertEqual(
-            ["Setup", "Log replay", "Driving"],
+            ["Setup", "Log replay", "Driving", "Setup A/B"],
             [tabs[0].tabText(it) for it in range(tabs[0].count())])
         # A vehicle is picked and stands in the 3D view at once.
         self.assertIsNotNone(feature.session.vehicle_stem)
@@ -512,7 +512,7 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         feature = self._open(vehicle='coilover_car')
         vehicle = feature.analysis.vehicle
         for axle in ('front', 'rear'):
-            for key in ('spring_rate', 'arb_rate'):
+            for key in ('spring_rate', 'arb_rate', 'tire_rate'):
                 self.assertIn((axle, key), vehicle.setup_spins)
 
     def _tab(self, feature):
@@ -689,6 +689,39 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         self.assertIn('GPS', page.speed_source.toolTip())
         self.assertNotIn(source, page.speed_source.toolTip())
 
+    def test_reopening_the_same_path_after_a_log_change(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.comparison
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._gps_log(tmp, laps=True)
+            feature.set_log(path)
+            tab.log_length.setValue(.5)
+            tab.log_run.click()
+            tab.tasks.setCurrentWidget(page)
+            page.keep['A'].click()
+            old = feature.results.get('road_car')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),speed (m/s),brake_pos (%)\n'
+                           '0,10,0\n0.5,12,40\n')
+            page.keep['B'].click()
+            self.assertIsNone(feature.results.summary('road_car', 'B'))
+            self.assertIn('log file', tab.banner.label.text())
+            self.assertFalse(page.keep['B'].isEnabled())
+            tab.log_run.click()
+            self.assertIn('changed on disk', tab.status.text())
+            self.assertFalse(page.keep['B'].isEnabled())
+            feature.set_log(path)
+            self.assertIn('log file', tab.banner.label.text())
+            self.assertIsNone(tab.track_plot.track())
+            self.assertFalse(tab.log_lap.count())
+            np.testing.assert_allclose(tab.driving.plot.data('Ref')[1],
+                                       [36., 43.2])
+            tab.log_run.click()
+            self.assertIs(old, feature.results.get('road_car'))
+            self.assertTrue(page.apply['A'].isEnabled())
+            self.assertFalse(page.keep['B'].isEnabled())
+
     def test_a_log_replaced_before_display_requires_a_fresh_read(self):
         feature = self._open(vehicle='road_car')
         tab = self._tab(feature)
@@ -707,6 +740,33 @@ class VehicleUITC(_Fixture, unittest.TestCase):
             self.assertIn('changed on disk', tab.status.text())
             feature.set_log(path)
             np.testing.assert_equal(tab.driving.plot.data('Ref')[1], [36, 72])
+
+    def test_removing_the_log_clears_the_open_comparison_only(self):
+        from PySide6.QtTest import QSignalSpy
+
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.comparison
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._gps_log(tmp, laps=True)
+            feature.set_log(path)
+            tab.log_length.setValue(.5)
+            tab.log_run.click()
+            tab.tasks.setCurrentWidget(page)
+            for slot in ('A', 'B'):
+                page.keep[slot].click()
+            self.assertEqual(['A', 'B'], page.plot.labels())
+            changed = QSignalSpy(page.details.textChanged)
+            os.remove(path)
+            self.assertTrue(changed.count() or changed.wait(3000))
+            self.assertFalse(page.plot.labels())
+            self.assertFalse(page.delta.labels())
+            self.assertIn("saved log", page.details.toPlainText())
+            for slot in ('A', 'B'):
+                self.assertFalse(page.keep[slot].isEnabled())
+                self.assertTrue(page.apply[slot].isEnabled())
+            page.apply['A'].click()
+            self.assertEqual(0, tab.tasks.currentIndex())
 
     def test_gps_path_keeps_lap_fixes_between_map_points(self):
         feature = self._open()
@@ -820,6 +880,175 @@ class VehicleUITC(_Fixture, unittest.TestCase):
             self.assertTrue(panel.plot.markers(label))
             panel.plot.set_cursor(.4)
             self.assertEqual(3., panel.plot.marker(label))
+            tab.tasks.setCurrentWidget(tab.comparison)
+            self.assertIn('clipped', tab.comparison.details.toPlainText())
+            self.assertFalse(tab.comparison.keep['A'].isEnabled())
+
+    def test_external_vehicle_edit_blocks_pinning_and_applying(self):
+        path = self._copy()
+        feature = self._open()
+        feature.open_vehicle_file(path)
+        tab = self._tab(feature)
+        page = tab.comparison
+        self._replay(feature, length=.5)
+        tab.tasks.setCurrentWidget(page)
+        page.keep['A'].click()
+        tab.tasks.setCurrentIndex(1)
+        with open(path) as fobj:
+            data = json.load(fobj)
+        data['sprung_mass'] += 1
+        with open(path, 'w') as fobj:
+            json.dump(data, fobj)
+        tab.tasks.setCurrentWidget(page)
+        self.assertIn('vehicle model', page.details.toPlainText())
+        self.assertFalse(page.keep['B'].isEnabled())
+        page.apply['A'].click()
+        self.assertIn('vehicle model has changed', tab.status.text())
+        with open(path, 'w') as fobj:
+            fobj.write('{')
+        before = tab.setups()
+        tab.reset_setup.click()
+        self.assertIn('not reset', tab.status.text())
+        self.assertEqual(before, tab.setups())
+
+    def test_save_compare_and_restore_setup_without_writing_vehicle(self):
+        path = self._copy()
+        with open(path) as fobj:
+            before = fobj.read()
+        feature = self._open()
+        feature.open_vehicle_file(path)
+        tab = self._tab(feature)
+        page = tab.comparison
+        self._replay(feature, length=.5)
+        original = tab.setups()
+        tab.tasks.setCurrentWidget(page)
+        self.assertTrue(page.keep['A'].isEnabled())
+        page.keep['A'].click()
+        self.assertFalse(page.apply['B'].isEnabled())
+        tab.tasks.setCurrentIndex(0)
+        spin = tab.setup_spins['front', 'tire_rate']
+        spin.setValue(spin.value() + 20.)
+        tab.tasks.setCurrentWidget(page)
+        self.assertFalse(page.keep['B'].isEnabled())
+        tab.log_run.click()
+        tab.tasks.setCurrentWidget(page)
+        page.keep['B'].click()
+        self.assertEqual(['A', 'B'], page.plot.labels())
+        self.assertIn('tire vertical rate', page.details.toPlainText())
+        page.channel.setCurrentIndex(page.channel.findData('load_fl'))
+        a, b = [np.asarray(page.plot.data(k)[1], dtype='float64')
+                for k in ('A', 'B')]
+        np.testing.assert_allclose(page.delta.data("")[1], b - a)
+        self.assertGreater(np.abs(b - a).max(), 0.)
+        page.delta.inspected.emit(.25)
+        self.assertEqual(.25, page.plot.cursor)
+        self.assertIn("B - A:", page.readout.text())
+        self.assertIn("kN", page.readout.text())
+        self.assertIn("Front brake share:", page.details.toPlainText())
+        self.assertIn("Assumed mu:", page.details.toPlainText())
+        page.apply['A'].click()
+        self.assertEqual(0, tab.tasks.currentIndex())
+        self.assertEqual(original, tab.setups())
+        self.assertTrue(feature.results.stale(path))
+        tab.tasks.setCurrentWidget(page)
+        page.apply['B'].click()
+        self.assertFalse(feature.results.stale(path))
+        tab.log_length.setValue(.6)
+        tab.log_run.click()
+        tab.tasks.setCurrentWidget(page)
+        page.keep['B'].click()
+        self.assertFalse(page.plot.labels())
+        self.assertIn('differs', page.details.toPlainText())
+        tab.reset_setup.click()
+        self.assertEqual(original, tab.setups())
+        with open(path) as fobj:
+            self.assertEqual(before, fobj.read())
+
+    def test_saved_setup_stays_with_its_vehicle_and_respects_edits(self):
+        feature = self._open(vehicle='coilover_car')
+        tab = self._tab(feature)
+        page = tab.comparison
+        tab.rigid_tire.setChecked(True)
+        self._replay(feature, length=.5)
+        tab.tasks.setCurrentWidget(page)
+        page.keep['A'].click()
+        self.assertIn("Rigid tire approximation", page.details.toPlainText())
+        self.assertIn("damping x 20", page.details.toPlainText())
+        tab.vehicle.setCurrentIndex(tab.vehicle.findData('road_car'))
+        self.assertFalse(page.apply['A'].isEnabled())
+        self.assertFalse(tab.rigid_tire.isChecked())
+        tab.vehicle.setCurrentIndex(tab.vehicle.findData('coilover_car'))
+        self.assertTrue(tab.rigid_tire.isChecked())
+        tab.tasks.setCurrentWidget(page)
+        self.assertTrue(page.apply['A'].isEnabled())
+        with mock.patch.object(feature, 'ask_save', return_value='temporary'):
+            feature.on_property_edited(('vehicle', 'sprung_mass'), '1450')
+        tab.tasks.setCurrentWidget(page)
+        page.apply['A'].click()
+        self.assertIn('vehicle model has changed', tab.status.text())
+        self.assertFalse(tab.rigid_tire.isChecked())
+        self.assertTrue(feature.results.stale('coilover_car'))
+
+    def test_replay_and_apply_preserve_unrounded_vehicle_inputs(self):
+        path = self._copy()
+        with open(path) as fobj:
+            data = json.load(fobj)
+        data['brake_bias'] = .6512345
+        data['drive_split'] = .112345
+        with open(path, 'w') as fobj:
+            json.dump(data, fobj)
+        feature = self._open()
+        feature.open_vehicle_file(path)
+        tab = self._tab(feature)
+        page = tab.comparison
+        original = tab.setups()
+        self._replay(feature, length=.5)
+        tab.tasks.setCurrentWidget(page)
+        page.keep['A'].click()
+        tab.bias.setValue(70.)
+        tab.drive.setCurrentIndex(1)
+        tab.setup_spins['front', 'arb_rate'].setValue(25.)
+        page.apply['A'].click()
+        self.assertFalse(feature.results.stale(path))
+        self.assertEqual(original, tab.setups())
+        tab.log_run.click()
+        tab.tasks.setCurrentWidget(page)
+        page.keep['B'].click()
+        self.assertIn("65.12345%", page.details.toPlainText())
+        self.assertIn("11.2345%", page.details.toPlainText())
+        a, b = feature.results.pair(path)
+        for key in ('brake_bias', 'drive_split'):
+            self.assertEqual(data[key], a['inputs']['options'][key])
+            self.assertEqual(data[key], b['inputs']['options'][key])
+        for key in ('roll', 'pitch', 'loads', 'travel'):
+            np.testing.assert_allclose(a['out'][key], b['out'][key],
+                                       rtol=0., atol=1.e-9)
+
+    def test_restore_interpolated_click_on_the_measured_range(self):
+        path = self._copy()
+        front = os.path.join(os.path.dirname(path), 'front.json')
+        with open(front) as fobj:
+            corner = json.load(fobj)
+        corner['spring']['damper'] = {
+            'kind': 'click_map', 'velocity': [-100., 0., 100.],
+            'curves': {'10': [-200., 0., 500.], '15': [-300., 0., 650.]},
+            'bump_clicks': 11.5}
+        with open(front, 'w') as fobj:
+            json.dump(corner, fobj)
+        feature = self._open()
+        feature.open_vehicle_file(path)
+        tab = self._tab(feature)
+        bump = tab.setup_spins['front', 'bump_clicks']
+        self.assertEqual((10, 15), (bump.minimum(), bump.maximum()))
+        self.assertEqual(11.5, bump.value())
+        self._replay(feature, length=.5)
+        tab.tasks.setCurrentWidget(tab.comparison)
+        tab.comparison.keep['A'].click()
+        bump.setValue(12)
+        self.assertEqual(12, tab.setups()['front']['bump_clicks'])
+        tab.comparison.apply['A'].click()
+        self.assertEqual(11.5, tab.setups()['front']['bump_clicks'])
+        self.assertFalse(feature.results.stale(path))
 
     def test_vehicle_frames_play_in_the_3d_view(self):
         feature = self._open(vehicle='coilover_car')
