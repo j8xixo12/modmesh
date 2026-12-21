@@ -49,6 +49,11 @@ DRIVER_CHANNELS = {
     'rpm': ("Engine speed", "rpm", 1.0),
     **{f'wheel_speed_{wheel.lower()}': (f"Wheel {wheel}", "km/h", 3.6)
        for wheel in WHEELS},
+    **{f'tire_temp_{w.lower()}': (f"Tire temperature {w}", "deg C", 1.)
+       for w in WHEELS},
+    **{f'tire_pressure_{w.lower()}': (f"Tire pressure {w}", "kPa", 1.e-3)
+       for w in WHEELS},
+    'drift_angle': ("Drift angle", "deg", DEG),
     'distance_traveled': ("Log distance", "m", 1.0),
     'accuracy': ("GPS accuracy", "m", 1.0),
     'gps_rate': ("GPS update rate", "Hz", 1.0),

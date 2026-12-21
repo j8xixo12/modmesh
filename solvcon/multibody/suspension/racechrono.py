@@ -57,6 +57,21 @@ __all__ = [
     'vehicle_motion',
 ]
 
+_WHEELS = {'fl': ('fl', 'lf', 'front_left', 'left_front'),
+           'fr': ('fr', 'rf', 'front_right', 'right_front'),
+           'rl': ('rl', 'lr', 'rear_left', 'left_rear'),
+           'rr': ('rr', 'rear_right', 'right_rear')}
+_TIRE_CHANNELS = {
+    f'tire_{quantity}_{wheel}': tuple(
+        alias for tire in ('tire', 'tyre', 'tpms')
+        for field in fields for corner in locations
+        for alias in (f'{tire}_{field}_{corner}', f'{corner}_{tire}_{field}',
+                      f'{tire}_{corner}_{field}'))
+    for wheel, locations in _WHEELS.items()
+    for quantity, fields in (('temp', ('temp', 'temperature')),
+                             ('pressure', ('pressure', 'press')))
+}
+
 #: The names a channel goes by, normalized (see :func:`_key`).
 ALIASES = {
     'time': ('timestamp', 'time', 'elapsed_time'),
@@ -69,11 +84,11 @@ ALIASES = {
     'longitudinal_acc': ('longitudinal_acc', 'longitudinal_acceleration',
                          'longitudinal_g'),
     'lateral_acc': ('lateral_acc', 'lateral_acceleration', 'lateral_g'),
-    'x_rate': ('x_rate_of_rotation', 'x_rotation_rate', 'gyro_x',
+    'x_rate': ('x_rate_of_rotation', 'x_rotation_rate', 'gyro_x', 'x_rate',
                'x_gyro', 'rotation_rate_x'),
-    'y_rate': ('y_rate_of_rotation', 'y_rotation_rate', 'gyro_y',
+    'y_rate': ('y_rate_of_rotation', 'y_rotation_rate', 'gyro_y', 'y_rate',
                'y_gyro', 'rotation_rate_y'),
-    'z_rate': ('z_rate_of_rotation', 'z_rotation_rate', 'gyro_z',
+    'z_rate': ('z_rate_of_rotation', 'z_rotation_rate', 'gyro_z', 'z_rate',
                'z_gyro', 'rotation_rate_z', 'yaw_rate'),
     'steering': ('steering_angle', 'steering_wheel_angle', 'steering'),
     'distance_traveled': ('distance_traveled', 'distance_travelled'),
@@ -91,6 +106,8 @@ ALIASES = {
     'wheel_speed_fr': ('wheel_speed_fr', 'front_right_wheel_speed'),
     'wheel_speed_rl': ('wheel_speed_rl', 'rear_left_wheel_speed'),
     'wheel_speed_rr': ('wheel_speed_rr', 'rear_right_wheel_speed'),
+    'drift_angle': ('drift_angle', 'vehicle_drift_angle', 'gps_drift_angle'),
+    **_TIRE_CHANNELS,
 }
 
 STANDARD_GRAVITY = 9.80665
@@ -101,6 +118,10 @@ EARTH_RADIUS = 6371008.8
 #: Do not interpolate across more than one nominal phone GPS period (s).
 MAX_GAP = 1.0
 
+_CELSIUS = ('c', 'degc', '\xb0c', 'celsius')
+_FAHRENHEIT = ('f', 'degf', '\xb0f', 'fahrenheit')
+_KELVIN = ('k', 'kelvin')
+
 #: Unit (normalized) to scale into SI.
 _UNITS = {
     '': 1.0, 's': 1.0, 'unixtime': 1.0, 'ms': 1e-3,
@@ -110,13 +131,15 @@ _UNITS = {
     'deg': math.pi / 180.0, '\xb0': math.pi / 180.0, 'rad': 1.0,
     'm': 1.0, 'km': 1e3,
     '%': 1.0, 'rpm': 1.0, 'pa': 1.0, 'kpa': 1e3, 'bar': 1e5, 'hz': 1.0,
+    'psi': 6894.757293168,
 }
 _CHANNEL_UNITS = {
     'time': ('s', 'ms', 'unixtime'),
     'lap_number': (),
     'speed': ('m/s', 'km/h', 'kph', 'mph'),
     'altitude': ('m', 'km'),
-    **dict.fromkeys(('latitude', 'longitude', 'bearing', 'steering'),
+    **dict.fromkeys(('latitude', 'longitude', 'bearing', 'steering',
+                     'drift_angle'),
                     ('deg', '\xb0', 'rad')),
     **dict.fromkeys(('lateral_acc', 'longitudinal_acc'),
                     ('g', 'm/s2', 'm/s^2', 'm/s\xb2')),
@@ -127,6 +150,8 @@ _CHANNEL_UNITS = {
     **dict.fromkeys(('accelerator_pos', 'throttle_pos', 'brake_pos',
                      'clutch_pos'), ('%',)),
     'brake_pressure': ('pa', 'kpa', 'bar'),
+    **{key: (_CELSIUS + _FAHRENHEIT + _KELVIN if '_temp_' in key
+             else ('pa', 'kpa', 'bar', 'psi')) for key in _TIRE_CHANNELS},
     'gear': ('',),
     'rpm': ('rpm',),
     **dict.fromkeys(('wheel_speed_fl', 'wheel_speed_fr', 'wheel_speed_rl',
@@ -177,7 +202,8 @@ def read_csv(path):
 
     :return: dict with ``columns`` (``[(key, unit, source)]`` in file
         order), ``data`` (``{index: array}`` in SI for supported units,
-        except percent and rpm, NaN where a channel has no sample),
+        except percent, rpm and temperatures in Celsius, NaN where a
+        channel has no sample),
         ``elapsed`` (seconds from the earliest finite stamp for each time
         column, keyed by index), ``meta`` (the metadata lines as
         ``{name: value}``), ``skipped`` (rows without a numeric time),
@@ -235,6 +261,10 @@ def read_csv(path):
             for row in body], dtype='float64')
         if scale is not None:
             values = values * scale
+        elif norm in _FAHRENHEIT:
+            values = (values - 32.) / 1.8
+        elif norm in _KELVIN:
+            values = values - 273.15
         if key in ALIASES['time'] and (
                 not norm or norm in _CHANNEL_UNITS['time']):
             elapsed[j] = _elapsed(body, j, values, scale)
@@ -550,7 +580,8 @@ def driver_channels(log):
     ``fragments`` flags lap numbers with isolated samples, missing markers
     or gaps longer than :data:`MAX_GAP` at a boundary.
     ``data`` maps available channel names to arrays in SI units, except
-    pedal positions in percent and rpm in revolutions per minute. Samples
+    pedal positions in percent, rpm in revolutions per minute and
+    ``tire_temp_*`` in Celsius. Tire pressures are Pa. Samples
     are not interpolated, and absent samples remain NaN. Acceleration,
     steering and z rate retain their logged signs and steering zero.
     ``sources`` and ``units`` map each returned channel to the original
@@ -571,7 +602,8 @@ def driver_channels(log):
              'z_rate', 'distance_traveled', 'accuracy', 'gps_rate',
              'accelerator_pos', 'throttle_pos', 'brake_pos', 'clutch_pos',
              'brake_pressure', 'gear', 'rpm', 'wheel_speed_fl',
-             'wheel_speed_fr', 'wheel_speed_rl', 'wheel_speed_rr')
+             'wheel_speed_fr', 'wheel_speed_rl', 'wheel_speed_rr',
+             'drift_angle', *_TIRE_CHANNELS)
     for name in names:
         candidates = []
         for j in _columns(log, name, can_first=name == 'speed'):
