@@ -20,7 +20,8 @@ if typing.TYPE_CHECKING or pilot.enable:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from solvcon.apps.suspension import _channelplot, _channels, _plots
+    from solvcon.apps.suspension import (
+        _channelplot, _channels, _comparison, _plots)
 
 
 def _zoom(plot, pos):
@@ -245,6 +246,65 @@ class ReplayPlotTC(unittest.TestCase):
                           rect.center())
         self.assertEqual(whole, span(rate))
         self.assertEqual(whole, span(angle))
+
+
+@testing.requires_pilot
+class OverlayTC(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        pilot.RManager.instance.setUp()
+
+    def test_equal_axes_survive_zoom_pan_and_resize(self):
+        plot = _comparison._Overlay()
+        self.addCleanup(plot.deleteLater)
+        plot.equal_axes = True
+        plot.resize(500, 300)
+        x = np.array([-3.0, 0.0, 7.0], dtype='float64')
+        y = np.array([-2.0, 4.0, 1.0], dtype='float64')
+        plot.set_curves([("trace", x, y, _plots.CURRENT_COLOR, False)])
+        plot.grab()
+
+        def scale():
+            limits, rect = plot.limits(), plot._lineplot_rect()
+            dx = (limits.xmax - limits.xmin) / rect.width()
+            dy = (limits.ymax - limits.ymin) / rect.height()
+            self.assertAlmostEqual(dx, dy)
+            return dx
+
+        initial = scale()
+        rect = plot._lineplot_rect()
+        pos = QPointF(rect.left() + rect.width() * 0.3,
+                      rect.top() + rect.height() * 0.4)
+        anchor = plot._to_data(pos)
+        _zoom(plot, pos)
+        self.assertLess(scale(), initial)
+        np.testing.assert_allclose(anchor, plot._to_data(pos))
+
+        start = pos.toPoint()
+        end = start + QPoint(30, 20)
+        before = plot._to_data(QPointF(start))
+        QTest.mousePress(plot, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(plot, end)
+        QTest.mouseRelease(plot, Qt.MouseButton.LeftButton, pos=end)
+        np.testing.assert_allclose(before, plot._to_data(QPointF(end)))
+        zoomed = scale()
+
+        plot.resize(300, 500)
+        plot.refresh()
+        plot.grab()
+        scale()
+        plot.resize(500, 300)
+        plot.grab()
+        self.assertAlmostEqual(zoomed, scale())
+        QTest.mouseDClick(plot, Qt.MouseButton.LeftButton,
+                          pos=plot._lineplot_rect().center())
+        scale()
+        limits = plot.limits()
+        self.assertLessEqual(limits.xmin, x.min())
+        self.assertGreaterEqual(limits.xmax, x.max())
+        self.assertLessEqual(limits.ymin, y.min())
+        self.assertGreaterEqual(limits.ymax, y.max())
 
 
 @testing.requires_pilot
