@@ -26,7 +26,7 @@ import numpy as np
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog,
-                               QLabel, QMessageBox)
+                               QLabel, QMenu, QMessageBox, QToolButton)
 
 from ...pilot import base
 
@@ -230,6 +230,17 @@ class SuspensionApp(base.PilotFeature):
         self.properties = _panel.PropertyPanel()
         self.properties.edited = self.on_property_edited
         self.analysis = _window.AnalysisPanel(handlers)
+        tab = self.analysis.vehicle
+        button = QToolButton(tab.tasks)
+        button.setText("Analyze")
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        for name in ("Corners", "Free driving", "Dampers", "Tires",
+                     "Virtual tests"):
+            menu.addAction(name)
+        menu.triggered.connect(lambda action: self.on_analyze(action.text()))
+        button.setMenu(menu)
+        tab.tasks.setCornerWidget(button)
         track = self.analysis.vehicle.track_plot
         for panel in (self.tree, self.properties, track):
             panel.setStyleSheet(self.analysis.styleSheet())
@@ -549,7 +560,7 @@ class SuspensionApp(base.PilotFeature):
     def on_vehicle_picked(self, stem):
         """Show another vehicle: its data, the run inputs it had when it
         was left, and the results it has."""
-        if stem is None:
+        if stem is None or self.analysis is None or self.session is None:
             return
         tab = self.analysis.vehicle
         if self._inputs_of is not None:
@@ -641,6 +652,58 @@ class SuspensionApp(base.PilotFeature):
         tab.vehicle.setCurrentIndex(index)
         tab.vehicle.blockSignals(False)
         self.on_vehicle_picked(stem)
+
+    def on_analyze(self, name):
+        """Open a snapshot without changing the replay or the saved pair."""
+        from . import (_corners, _dampers, _free_driving, _tire_analysis,
+                       _virtual_tests)
+
+        if self.analysis is None or self.session is None:
+            return
+        tab = self.analysis.vehicle
+        page = tab.driving
+        stem = self.session.vehicle_stem
+        try:
+            if name == "Tires":
+                return _tire_analysis.open_tires(
+                    tab, self.results, stem, page.driver)
+            if name == "Dampers":
+                out = self.results.get(stem)
+                if not out or 'dampers' not in out or self.results.stale(stem):
+                    raise ValueError("Calculate motion with current inputs.")
+                dialog = _dampers.open_dampers(tab, out)
+                tab.replay.frame_shown.connect(dialog.follow_frame)
+                dialog.seeked.connect(lambda t: self._seek_sample(out, t))
+                if self.active and self.frames:
+                    dialog.set_time(self.timeline.times[self.timeline.index])
+                title = f"Dampers | {stem} | {os.path.basename(out['path'])}"
+                if out.get('stop_reason'):
+                    title += " (partial)"
+                dialog.setWindowTitle(title)
+                return dialog
+            if name == "Virtual tests":
+                vehicle = self.session._vehicle(stem, tab.setups())
+                return _virtual_tests.open_tests(tab, vehicle)
+
+            index = page.reference.currentIndex()
+            if index <= 0 or page.log is None or page.driver is None:
+                raise ValueError("Open a log and select a Ref lap in Driving.")
+            ref = page.driver['laps'][index - 1][0]
+            speed = page.driver['speed_index']
+            if name == "Corners":
+                dialog = _corners.open_corners(tab, page.log, ref, speed)
+            else:
+                vehicle = self.session._vehicle(stem, tab.setups())
+                shell = (self._vehicle_shell if self._vehicle_design
+                         and self._vehicle_design[0] == stem else None)
+                dialog = _free_driving.open_free_driving(
+                    tab, page.log, ref, speed, vehicle, mgr=self._mgr,
+                    shell=shell)
+            path = os.path.basename(tab.log_path or "")
+            dialog.setWindowTitle(f"{dialog.windowTitle()} | {path}")
+            return dialog
+        except (OSError, ValueError, RuntimeError, LookupError) as exc:
+            tab.status.setText(f"{name}: {exc}")
 
     def on_log_open(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -946,7 +1009,7 @@ class SuspensionApp(base.PilotFeature):
             tab.replay.label.setText("")
             tab.show_replay_time(None, False)
 
-    def _show_frame(self, force=False):
+    def _show_frame(self, force=False, inspect=False):
         """Show the frame of the time of the timeline: the 3D pose, the
         slider, the label, and the cursors of the replay."""
         if not self.frames or self.analysis is None or self.session is None:
@@ -966,8 +1029,25 @@ class SuspensionApp(base.PilotFeature):
                                  f"{len(self.frames)})")
         if self.active:
             tab.show_replay_time(stamp)
+            # Damper samples can be more frequent than saved 3D poses.
+            tab.replay.frame_shown.emit(run, self.timeline.time if inspect
+                                        else stamp)
         else:
             tab.show_replay_time(None, False)
+
+    def _seek_sample(self, run, seconds):
+        """Let a damper snapshot seek only its own visible replay."""
+        if (self.analysis is None or self.session is None or not self.active
+                or not self.frames):
+            return
+        tab = self.analysis.vehicle
+        stem = self.session.vehicle_stem
+        if (tab.tasks.currentIndex() != _window.REPLAY_PAGE
+                or self.results.get(stem) is not run):
+            return
+        tab.replay.play.setChecked(False)
+        self.timeline.seek(seconds)
+        self._show_frame(inspect=True)
 
     def on_frame(self, index):
         if not self.frames:

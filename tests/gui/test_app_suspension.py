@@ -520,6 +520,60 @@ class VehicleUITC(_Fixture, unittest.TestCase):
             self.fail(feature.error or "the analysis window did not open")
         return feature.analysis.vehicle
 
+    def test_analysis_menu(self):
+        from PySide6.QtWidgets import QDialog, QToolButton
+
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        button = tab.tasks.cornerWidget()
+        assert isinstance(button, QToolButton)
+        menu = button.menu()
+        assert menu is not None
+        actions = menu.actions()
+        self.assertEqual(["Corners", "Free driving", "Dampers", "Tires",
+                          "Virtual tests"], [a.text() for a in actions])
+        actions[0].trigger()
+        self.assertIn("Ref lap", tab.status.text())
+        self._replay(feature, length=.5)
+        tab.driving.reference.setCurrentIndex(1)
+        for action in actions:
+            with self.subTest(action=action.text()):
+                action.trigger()
+                dialogs = [d for d in tab.findChildren(QDialog)
+                           if d.isVisible()]
+                self.assertEqual(1, len(dialogs), tab.status.text())
+                dialogs[0].close()
+
+    def test_damper_cursor_tracks_only_its_replay(self):
+        from solvcon.apps.suspension import _dampers
+
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        self._replay(feature, length=.5)
+        feature.on_seek(.2)
+        dialog = feature.on_analyze("Dampers")
+        assert isinstance(dialog, _dampers._DamperDialog)
+        self.addCleanup(dialog.close)
+        self.assertAlmostEqual(dialog.plots['travel'].cursor, .2)
+        tab.replay.play.click()
+        feature._anim_tick(.1)
+        self.assertAlmostEqual(dialog.plots['load'].cursor, .3)
+        dialog.slider.setValue(11)
+        self.assertFalse(feature.anim_timer.isActive())
+        self.assertAlmostEqual(dialog.plots['speed'].cursor, .11)
+        self.assertAlmostEqual(feature.timeline.time, .11)
+        self.assertLessEqual(
+            abs(feature.timeline.times[feature.timeline.index] - .11), .01001)
+
+        tab.tasks.setCurrentIndex(0)
+        dialog.slider.setValue(18)
+        self.assertAlmostEqual(feature.timeline.time, .11)
+        self._replay(feature, length=.4)
+        feature.on_seek(.3)
+        self.assertAlmostEqual(dialog.plots['load'].cursor, .18)
+        dialog.slider.setValue(10)
+        self.assertAlmostEqual(feature.timeline.time, .3)
+
     def test_laps_and_pedals_before_and_after_a_failed_replay(self):
         feature = self._open(vehicle='road_car')
         tab = self._tab(feature)

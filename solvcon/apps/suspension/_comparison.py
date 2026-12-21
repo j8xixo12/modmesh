@@ -187,6 +187,7 @@ class DrivingPage(_Comparison):
 
     def show_log(self, out):
         """Replace the lap choices, including after an unsuccessful read."""
+        self.log = None
         self.driver = None
         self.track = None
         self.laps = []
@@ -202,6 +203,7 @@ class DrivingPage(_Comparison):
                         "Open a RaceChrono CSV to inspect driving data.")
             return
         self.driver = out['driver']
+        self.log = out.get('log')
         self._path = out['path']
         self._stats = driving.consistency(self.driver)
         self.track = out['gps']

@@ -861,7 +861,7 @@ class SuspensionSession(object):
             track.update(completed=True, message='',
                          path=os.path.abspath(str(path)))
         return {'completed': True, 'message': '', 'driver': driver,
-                'revision': revision, 'gps': gps,
+                'revision': revision, 'gps': gps, 'log': log,
                 'track': track, 'path': os.path.abspath(str(path))}
 
     def log_track(self, path):

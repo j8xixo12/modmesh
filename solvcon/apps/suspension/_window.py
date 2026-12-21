@@ -13,7 +13,7 @@ filled by the app from the session, so the panel holds no result.
 import os
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, QSize, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout,
@@ -128,6 +128,8 @@ class TimelineBar(QWidget):
     """The time of the 3D frames of the result in sight: Play, the rate, a
     slider over the frames, and the part that plays.  It stays below the
     plots of every task page."""
+
+    frame_shown = Signal(object, float)
 
     def __init__(self, handlers, parent=None):
         super().__init__(parent)
@@ -639,7 +641,7 @@ class VehicleTab(QWidget):
         self.steer_note.setStyleSheet(
             "border-left: 3px solid #d9a400; padding-left: 6px;")
         self.steer_note.hide()
-        self.tasks.setCornerWidget(self.steer_note)
+        self.tasks.setCornerWidget(self.steer_note, Qt.Corner.TopLeftCorner)
         replay.addWidget(self.banner)
         self.telemetry = Telemetry()
         replay.addWidget(self.telemetry)
