@@ -27,12 +27,14 @@ governs.  A damper carries nothing in a steady state, so the replay keeps
 the loads of the steady rig.  Without it the wheels slide sideways freely
 and the body rolls about the mass center of the car instead of its roll
 axis (a 30 percent higher roll frequency than the roll model of the
-closed form).  A very soft support of the chassis (:data:`SUPPORT_HZ`,
-critically damped) stops the drift in x and yaw.  Roll, pitch, and heave
-are free, so the suspension, the bars, the dampers, the stops, and the
-tires set them.  No tire slip curve enters (only the slip damping of the
-patches): the replay checks the suspension and body model against the
-measured body rates, independent of the tire curve.
+closed form).  Soft supports at :data:`SUPPORT_HZ` stop drift in x and y.
+The steady rig's yaw support keeps the chassis aligned with the recorded
+acceleration axes, including when the replay starts in a turn.  It can
+carry a moment under combined braking or drive and cornering.  Roll, pitch,
+and heave are free, so the suspension, the bars, the dampers, the stops,
+and the tires set them.  No tire slip curve enters (only the slip damping
+of the patches): the replay checks the suspension and body model against
+the measured body rates, independent of the tire curve.
 
 The accelerations are taken in the road plane.  An accelerometer tilts with
 the body, so a raw reading holds g sin(roll), about 0.035 g per 2 deg of
@@ -56,7 +58,7 @@ __all__ = [
     'patch_support',
 ]
 
-#: The frequency (Hz) of the chassis on its support in x, y, and yaw.
+#: The frequency (Hz) of the chassis on its support in x and y.
 SUPPORT_HZ = 0.2
 #: The factor on the radial stiffness and damping of the tires of a replay
 #: with rigid tires.  The wheel center then keeps its height over the road
@@ -115,20 +117,24 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         caster lift, and the scrub of the steered linkage enter the travel
         and the loads.  The applied forces stay in the road axes of the
         car: the steer angle does not turn them.
-    :param rigid_tire: leave the tire deflection out (:data:`RIGID_TIRE`):
-        the wheels stay on the road at their radius, a lifted wheel still
-        carries no load
+    :param rigid_tire: multiply tire stiffness and damping by
+        :data:`RIGID_TIRE`. Deflection and wheel unloading remain possible.
     :return: dict with ``time``, ``ax``, ``ay`` (the inputs used), ``roll``
         (rad, + right side down: the outside of a left turn), ``pitch``
         (rad, + nose down), ``heave`` (m, the CG rise from the start),
         ``roll_rate`` and ``pitch_rate`` (rad/s about the chassis x and
         y), ``travel`` (m, (n, 4) wheel travel to the body from the start,
         + bump, :data:`car.CORNERS` order), ``loads`` (N, (n, 4)),
-        ``support`` (largest support force, N), ``rack`` (m, zeros without
-        one), ``poses`` and ``pose_times``, ``models``. ``lift_time`` is
-        the first wheel lift in seconds from the start or None.
+        ``support`` (horizontal support force magnitude, N), ``yaw_moment``
+        (rig torque on the chassis about global z, N m, including damping),
+        ``yaw_stiffness`` (N m/rad),
+        ``rack`` (m, zeros without one), ``poses``, ``pose_times`` and
+        ``models``. ``lift_time`` is the first wheel lift in seconds from
+        the start or None.
         ``grip_warning`` reports demand above mu g without limiting it.
         ``stop_reason`` gives the cause and time of a partial replay.
+        ``expected_records`` is the planned number of records, including
+        the initial sample, even if the replay stops early.
     """
     time = np.asarray(time, dtype='float64')
     if (time.ndim != 1 or len(time) < 2 or not np.isfinite(time).all()
@@ -167,8 +173,11 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
                                                               "rear"))
     inertia_z = float(vm.sprung_inertia[2])
     omega = 2.0 * math.pi * SUPPORT_HZ
-    stiffness = (mass_total * omega ** 2, inertia_z * omega ** 2)
-    damping = (2.0 * mass_total * omega, 2.0 * inertia_z * omega)
+    # Side forces on the loaded outer wheels can overpower a soft yaw
+    # spring while the equilibrium solver updates the load distribution.
+    stiffness = (mass_total * omega ** 2, car.SOFT_SUPPORT)
+    damping = (2.0 * mass_total * omega,
+               2.0 * math.sqrt(inertia_z * stiffness[1]))
     steer = None
     if rack is not None:
         # The rack holds its last value past the end (a step may look
@@ -234,13 +243,21 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
                 torque = torque + chassis_torque
             s.set_applied_load(num, list(force), list(torque))
 
-    # The start: the static fixed point at the first sample.
+    def equilibrium(scale, fz):
+        apply(scale * ax[0], scale * ay[0], fz)
+        return s.find_equilibrium(tol=1e-10)
+
     fz = np.array([(vm.corner_sprung_mass(name.startswith("front"))
                     + car._corner_mass(models[name])) * gravity
-                   for name in car.CORNERS])
-    for _ in range(30):
-        apply(ax[0], ay[0], fz)
-        res = s.find_equilibrium(tol=1e-10)
+                   for name in car.CORNERS], dtype="float64")
+    for iteration in range(30):
+        res = equilibrium(1.0, fz)
+        # Newton restores the pose on failure. With stiff tires a
+        # half-load pose can seed the full solve at the same instant.
+        if (iteration == 0 and not res["converged"]
+                and (ax[0] != 0.0 or ay[0] != 0.0)
+                and equilibrium(0.5, fz)["converged"]):
+            res = equilibrium(1.0, fz)
         if not res["converged"]:
             raise RuntimeError(f"replay: no equilibrium at the start: "
                                f"{res['message']}")
@@ -267,9 +284,12 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     pose_every = max(1, round(pose_dt / dt))
     rec = {"time": [], "ax": [], "ay": [], "rack": [], "roll": [],
            "pitch": [], "heave": [], "roll_rate": [], "pitch_rate": [],
-           "travel": [], "loads": [], "support": []}
+           "travel": [], "loads": [], "support": [], "yaw_moment": []}
     poses, pose_times = [], []
-    steps = math.floor((time[-1] - time[0]) / dt + 1e-9)
+    last_record_pose = None
+    # At 2 ms per step, 1e-8 of a step covers the rounding of a duration
+    # obtained by subtracting two log timestamps up to 100000 s.
+    steps = math.floor((time[-1] - time[0]) / dt + 1e-8)
     t0 = time[0]
     lift_time = None
     stop_reason = grip_warning = ""
@@ -296,7 +316,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             break
         if (mu is not None and not grip_warning
                 and math.hypot(a_x, a_y) > mu * gravity):
-            grip_warning = f"demand exceeds tire grip at {elapsed:.3f} s"
+            grip_warning = (f"demand exceeds assumed mu = {mu:g} at "
+                            f"{elapsed:.3f} s; input unchanged")
         if 0 == step % every:
             pos = np.asarray(s.get_body_positions())
             quat = np.asarray(s.get_body_quaternions())
@@ -318,6 +339,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             sup = mbs.get_force_element_loads(h["chassis_support"])
             rec["support"].append(float(np.linalg.norm(
                 np.asarray(sup["force_j"])[:2])))
+            rec["yaw_moment"].append(float(sup["torque_j"][2]))
         if step % pose_every == 0 or step % every == 0:
             pose = car.vehicle_pose(s, h, follow=True)
             if step % every == 0:
@@ -325,7 +347,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             if step % pose_every == 0:
                 poses.append(pose)
                 pose_times.append(elapsed)
-    if not poses:
+    if last_record_pose is None:
         raise RuntimeError(f"replay: {stop_reason}")
     while pose_times[-1] > rec["time"][-1]:
         poses.pop()
@@ -333,7 +355,9 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     if pose_times[-1] < rec["time"][-1]:
         poses.append(last_record_pose)
         pose_times.append(rec["time"][-1])
-    out = {key: np.array(val) for key, val in rec.items()}
+    out: dict = {k: np.array(v, dtype='float64') for k, v in rec.items()}
+    out["yaw_stiffness"] = stiffness[1]
+    out["expected_records"] = steps // every + 1
     out["lift_time"] = lift_time
     out["grip_warning"] = grip_warning
     out["stop_reason"] = stop_reason

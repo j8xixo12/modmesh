@@ -14,6 +14,7 @@
 * ``compare`` recovers the gain and the delay of a scaled, shifted rate.
 """
 
+import itertools
 import math
 
 import numpy as np
@@ -196,6 +197,7 @@ def test_lift_precedes_loss_of_support(road_car):
         multibody, road_car, [12., 13.], [0., 0.], [0., 3 * G],
         record_dt=0.006, pose_dt=0.02)
     assert 0 < run["lift_time"] < run["time"][-1] < 1
+    assert len(run["time"]) < run["expected_records"] == 167
     assert "support" in run["stop_reason"]
     assert run["stop_reason"].endswith(" s")
     assert run["pose_times"][-1] == run["time"][-1]
@@ -208,7 +210,7 @@ def test_grip_warning_keeps_the_demand(road_car, monkeypatch):
     monkeypatch.setattr(road_car, "mu", 0.1)
     run = replay.acceleration_replay(
         multibody, road_car, [0., 0.02], [0., 0.], [0., 2.])
-    assert run["grip_warning"]
+    assert "assumed mu = 0.1" in run["grip_warning"]
     assert run["ay"][-1] == 2.
     assert run["lift_time"] is None
     assert not run["stop_reason"]
@@ -226,8 +228,88 @@ def test_invalid_replay_input(road_car, options):
         replay.acceleration_replay(multibody, road_car, **(inputs | options))
 
 
+@pytest.mark.parametrize("stem", ["road_car", "coilover_car"])
+def test_loaded_start_is_a_stable_equilibrium(road_car, stem):
+    vm = car.VehicleModel.load(stem)
+    time = np.array([12.0, 12.1], dtype="float64")
+    ax = np.array([0.0, 0.0], dtype="float64")
+    ay = np.array([0.55, 0.55], dtype="float64") * G
+    run = replay.acceleration_replay(multibody, vm, time, ax, ay,
+                                     record_dt=0.02)
+
+    assert run["time"][0] == 0.0
+    assert run["time"][-1] == pytest.approx(0.1)
+    assert not run["stop_reason"]
+    assert run["lift_time"] is None
+    np.testing.assert_allclose(run["ax"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(run["ay"], ay[0], atol=1e-12)
+    assert np.all(run["loads"][0] > 0.0)
+    assert run["loads"][0, 1] > run["loads"][0, 0]
+    assert run["loads"][0, 3] > run["loads"][0, 2]
+    np.testing.assert_allclose(run["loads"].sum(axis=1), run["mass"] * G,
+                               rtol=1e-6)
+    assert np.max(np.abs(run["yaw_moment"])) < 1.0
+    assert np.max(np.abs(run["roll"] - run["roll0"])) < 1e-7
+    assert np.max(np.abs(run["loads"] - run["loads"][0])) < 0.01
+
+
+def test_rigid_combined_turn_starts_at_full_equilibrium(road_car):
+    time = np.array([12.0, 12.1], dtype="float64")
+    ax = np.array([0.3, 0.3], dtype="float64") * G
+    ay = np.array([-0.8, -0.8], dtype="float64") * G
+    run = replay.acceleration_replay(multibody, road_car, time, ax, ay,
+                                     rigid_tire=True, record_dt=0.02)
+
+    np.testing.assert_allclose(run["time"],
+                               np.linspace(0.0, 0.1, 6, dtype="float64"),
+                               atol=1e-12)
+    np.testing.assert_allclose(run["ax"], ax[0], atol=1e-12)
+    np.testing.assert_allclose(run["ay"], ay[0], atol=1e-12)
+    assert not run["stop_reason"]
+    assert run["lift_time"] is None
+    assert np.all(run["loads"] > 0.0)
+    assert run["loads"][0, 0] > run["loads"][0, 1]
+    assert run["loads"][0, 2] > run["loads"][0, 3]
+    np.testing.assert_allclose(run["loads"].sum(axis=1), run["mass"] * G,
+                               rtol=1e-6)
+    assert np.max(np.abs(run["roll"] - run["roll0"])) < 1e-7
+    assert np.max(np.abs(run["loads"] - run["loads"][0])) < 0.01
+
+
+def test_mirror_braking_turn_with_steering_rack(road_car):
+    time = np.array([0.0, 0.1], dtype="float64")
+    ax = np.full(2, -0.35 * G, dtype="float64")
+    runs = []
+    for sign in (1.0, -1.0):
+        ay = np.full(2, sign * 0.75 * G, dtype="float64")
+        rack = np.full(2, sign * 0.008, dtype="float64")
+        run = replay.acceleration_replay(multibody, road_car, time, ax, ay,
+                                         rack=rack, record_dt=0.02)
+        assert not run["stop_reason"]
+        assert run["lift_time"] is None
+        assert run["time"][-1] == pytest.approx(0.1)
+        assert np.all(run["loads"] > 0.0)
+        assert np.max(run["support"]) < 0.01
+        for key in ("roll", "pitch"):
+            assert np.max(np.abs(run[key] - run[key][0])) < 1e-7
+        assert np.max(np.abs(run["loads"] - run["loads"][0])) < 0.01
+        assert np.max(np.abs(run["yaw_moment"]
+                             - run["yaw_moment"][0])) < 0.01
+        runs.append(run)
+
+    left, right = runs
+    assert left["roll"][0] > 0.01
+    np.testing.assert_allclose(left["roll"], -right["roll"], atol=1e-7)
+    np.testing.assert_allclose(left["pitch"], right["pitch"], atol=1e-7)
+    np.testing.assert_allclose(left["loads"], right["loads"][:, [1, 0, 3, 2]],
+                               atol=0.01, rtol=0.0)
+    assert np.all(left["yaw_moment"] < -100.0)
+    np.testing.assert_allclose(left["yaw_moment"], -right["yaw_moment"],
+                               atol=0.01, rtol=0.0)
+
+
 def test_start_loads_must_converge(road_car, monkeypatch):
-    forces = iter(([3000.] * 4 + [4000.] * 4) * 15)
+    forces = itertools.cycle([3000.] * 4 + [4000.] * 4)
     monkeypatch.setattr(multibody, "get_tire_state",
                         lambda tire: {"normal_force": next(forces)})
     with pytest.raises(RuntimeError, match="fixed point"):
@@ -235,18 +317,82 @@ def test_start_loads_must_converge(road_car, monkeypatch):
                                    [0., 0.], [0., 0.])
 
 
-def test_solver_failure_is_not_a_partial_replay(road_car, monkeypatch):
+def _patch_replay_solver(monkeypatch, **methods):
+    """Leave the quarter-car solves that set the spring preload intact."""
     build = car.build
+    originals = {}
 
+    def patched_build(*args, **kwargs):
+        system, handles = build(*args, **kwargs)
+        for name, method in methods.items():
+            originals[name] = getattr(type(system), name)
+            monkeypatch.setattr(type(system), name, method)
+        return system, handles
+
+    monkeypatch.setattr(car, "build", patched_build)
+    return originals
+
+
+@pytest.mark.parametrize("seed_converges", [False, True])
+def test_seed_cannot_replace_failed_full_load(road_car, monkeypatch,
+                                              seed_converges):
+    attempts = []
+
+    def record_load(system, num, force, torque):
+        if num == 1:
+            attempts.append(-force[1] / road_car.sprung_mass / G)
+        originals["set_applied_load"](system, num, force, torque)
+
+    def reject_full(system, **kwargs):
+        if attempts[-1] == pytest.approx(0.25):
+            if not seed_converges:
+                return {"converged": False, "message": "seed failure"}
+            return originals["find_equilibrium"](system, **kwargs)
+        return {"converged": False, "message": "full-load failure"}
+
+    originals = _patch_replay_solver(monkeypatch, set_applied_load=record_load,
+                                     find_equilibrium=reject_full)
+    with pytest.raises(RuntimeError, match="full-load failure"):
+        replay.acceleration_replay(multibody, road_car, [0., 0.02],
+                                   [0., 0.], [0.5 * G, 0.5 * G])
+    expected = [0.5, 0.25, 0.5] if seed_converges else [0.5, 0.25]
+    assert attempts == pytest.approx(expected)
+
+
+def test_seed_preserves_moving_rack_and_full_input(road_car, monkeypatch):
+    time = [12., 12.05, 12.1, 12.15, 12.2]
+    ax = np.array([-.27, -.3, -.22, -.1, .02], dtype="float64") * G
+    ay = np.array([.62, .7, .69, .63, .57], dtype="float64") * G
+    rack = [.006, .007, .0075, .007, .0065]
+
+    def run():
+        return replay.acceleration_replay(multibody, road_car, time, ax, ay,
+                                          rack=rack, record_dt=.01)
+
+    def fail_once(system, **kwargs):
+        monkeypatch.setattr(type(system), "find_equilibrium",
+                            originals["find_equilibrium"])
+        return {"converged": False, "message": "initial solve failed"}
+
+    direct = run()
+    originals = _patch_replay_solver(monkeypatch, find_equilibrium=fail_once)
+    seeded = run()
+    assert not seeded["stop_reason"]
+    assert seeded["time"][-1] == pytest.approx(.2)
+    for key in ("time", "ax", "ay", "rack"):
+        np.testing.assert_array_equal(seeded[key], direct[key])
+    for key in ("roll", "pitch", "travel"):
+        np.testing.assert_allclose(seeded[key], direct[key], atol=1.e-7)
+    np.testing.assert_allclose(seeded["loads"], direct["loads"], atol=.01)
+    np.testing.assert_allclose(seeded["yaw_moment"], direct["yaw_moment"],
+                               atol=.01)
+
+
+def test_solver_failure_is_not_a_partial_replay(road_car, monkeypatch):
     def fail(system):
         raise RuntimeError("unexpected solver failure")
 
-    def build_with_failure(*args, **kwargs):
-        system, handles = build(*args, **kwargs)
-        monkeypatch.setattr(type(system), "solve", fail)
-        return system, handles
-
-    monkeypatch.setattr(car, "build", build_with_failure)
+    _patch_replay_solver(monkeypatch, solve=fail)
     with pytest.raises(RuntimeError, match="unexpected solver failure"):
         replay.acceleration_replay(multibody, road_car, [0., 0.02],
                                    [0., 0.], [0., 0.])
