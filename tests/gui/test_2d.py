@@ -472,20 +472,35 @@ class PainterToolboxTC(unittest.TestCase):
     R2DWidgetWorldTC.test_draw_tool_round_trip.
     """
 
-    @classmethod
-    def setUpClass(cls):
-        cls.mgr = pilot.RManager.instance.setUp()
+    def setUp(self):
+        from solvcon import pilot
+        from solvcon.pilot import painter as _painter
+        from solvcon.pilot.canvas import _canvas_gui
+
+        self.mgr = pilot.RManager.instance.setUp()
+        self.painter = _painter.Painter(mgr=self.mgr)
+        self.canvas = _canvas_gui.Canvas(mgr=self.mgr, painter=self.painter)
+        self.previous = self.mgr.mdiArea.subWindowList()
+
+    def tearDown(self):
+        # Each standalone toolbox adds a dock to the shared main window.
+        area = self.mgr.mdiArea
+        dock = self.painter._dock
+        if dock is not None:
+            area.subWindowActivated.disconnect(
+                self.painter._on_subwindow_activated)
+            self.mgr.mainWindow.removeDockWidget(dock)
+            dock.deleteLater()
+        for sub in area.subWindowList():
+            if sub not in self.previous:
+                sub.close()
 
     def test_create_blank_canvas_shows_toolbox(self):
         """'Create blank 2D canvas' opens an empty, focused canvas on the
         select tool and brings up the Painter toolbox.
         """
-        from solvcon.pilot.canvas import _canvas_gui
-        from solvcon.pilot import painter as _painter
-        painter = _painter.Painter(mgr=self.mgr)
-        canvas = _canvas_gui.Canvas(mgr=self.mgr, painter=painter)
-        widget = canvas._create_blank_2d_canvas()
-        self.assertIsNotNone(painter._dock)
+        widget = self.canvas._create_blank_2d_canvas()
+        self.assertIsNotNone(self.painter._dock)
         self.assertEqual(widget.drawTool, "select")
 
     def test_draw_across_blank_canvases(self):
@@ -496,12 +511,8 @@ class PainterToolboxTC(unittest.TestCase):
         """
         import gc
         from PySide6 import QtWidgets
-        from solvcon.pilot.canvas import _canvas_gui
-        from solvcon.pilot import painter as _painter
-        painter = _painter.Painter(mgr=self.mgr)
-        canvas = _canvas_gui.Canvas(mgr=self.mgr, painter=painter)
-        first = canvas._create_blank_2d_canvas()
-        second = canvas._create_blank_2d_canvas()
+        first = self.canvas._create_blank_2d_canvas()
+        second = self.canvas._create_blank_2d_canvas()
         del first, second
         gc.collect()
         self.mgr.show()
@@ -530,11 +541,7 @@ class PainterToolboxTC(unittest.TestCase):
         moving then forcing a repaint triggered a null pointer dereference.
         """
         from PySide6 import QtWidgets
-        from solvcon.pilot.canvas import _canvas_gui
-        from solvcon.pilot import painter as _painter
-        painter = _painter.Painter(mgr=self.mgr)
-        canvas = _canvas_gui.Canvas(mgr=self.mgr, painter=painter)
-        canvas._create_blank_2d_canvas()
+        self.canvas._create_blank_2d_canvas()
         self.mgr.show()
         sub = self.mgr.mdiArea.subWindowList()[-1]
         sub.show()
@@ -557,12 +564,8 @@ class PainterToolboxTC(unittest.TestCase):
         that the headless round-trip test cannot reach.
         """
         from PySide6 import QtWidgets
-        from solvcon.pilot.canvas import _canvas_gui
-        from solvcon.pilot import painter as _painter
-        painter = _painter.Painter(mgr=self.mgr)
-        canvas = _canvas_gui.Canvas(mgr=self.mgr, painter=painter)
-        canvas._create_blank_2d_canvas()
-        world = canvas._blank_worlds[-1]
+        self.canvas._create_blank_2d_canvas()
+        world = self.canvas._blank_worlds[-1]
         self.mgr.show()
         sub = self.mgr.mdiArea.subWindowList()[-1]
         sub.show()

@@ -126,6 +126,32 @@ class SuspensionAppTC(_Fixture, unittest.TestCase):
         feature.show_vehicle_design()
         self.assertTrue(feature.view._motion_quality)
 
+    def test_closing_restores_the_height_of_the_hidden_console(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QDockWidget, QLabel
+
+        main = self.mgr.mainWindow
+        if not main.isVisible():
+            self.addCleanup(main.hide)
+            main.show()
+        console = QDockWidget("Console")
+        console.setWidget(QLabel("Output"))
+        self.addCleanup(console.deleteLater)
+        self.addCleanup(main.removeDockWidget, console)
+        main.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, console)
+        console.show()
+        QApplication.processEvents()
+        height = console.height()
+
+        feature = self._open()
+        self.assertFalse(console.isVisible())
+        feature.reset_workspace()
+        QApplication.processEvents()
+        feature.close()
+        QApplication.processEvents()
+        self.assertTrue(console.isVisible())
+        self.assertEqual(height, console.height())
+
     def test_component_search_filters_and_restores_external_selection(self):
         feature = self._open()
         tree = feature.tree
@@ -337,12 +363,36 @@ class ViewNavigationTC(_Fixture, unittest.TestCase):
         _, view = self._view()
         view.transition_ms = 120
         view.set_view('left')
+        self.assertTrue(view._anim_timer.isActive())
         import time
         deadline = time.monotonic() + 5.0
         while view._anim is not None and time.monotonic() < deadline:
             QApplication.processEvents()
         self.assertIsNone(view._anim)
+        self.assertFalse(view._anim_timer.isActive())
         np.testing.assert_allclose([0, -1, 0],
+                                   self._forward(view.main_state()),
+                                   atol=1.e-6)
+
+    def test_delayed_camera_tick_uses_the_latest_transition(self):
+        _, view = self._view()
+        view.set_view('front')
+        view.transition_ms = 250
+        with mock.patch('time.monotonic', return_value=2.) as now:
+            view.set_view('left')
+            now.return_value = 2.125
+            view._anim_timer.timeout.emit()
+            halfway = self._forward(view.main_state())
+            d = -math.sqrt(0.5)
+            np.testing.assert_allclose(halfway, [d, d, 0.], atol=1.e-6)
+            view.set_view('top')
+            now.return_value = 2.25
+            view._anim_timer.timeout.emit()
+            self.assertTrue(view._anim_timer.isActive())
+            now.return_value = 2.5
+            view._anim_timer.timeout.emit()
+        self.assertFalse(view._anim_timer.isActive())
+        np.testing.assert_allclose([0, 0, -1],
                                    self._forward(view.main_state()),
                                    atol=1.e-6)
 
@@ -1224,6 +1274,10 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         return max(yaws) - min(yaws)
 
     def test_setup_page_shows_the_design_pose(self):
+        main = self.mgr.mainWindow
+        if not main.isVisible():
+            self.addCleanup(main.hide)
+            main.show()
         feature = self._open(vehicle='coilover_car')
         view = feature.view
         vehicle = feature.analysis.vehicle

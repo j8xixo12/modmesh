@@ -156,6 +156,7 @@ class ChromeTC(unittest.TestCase):
                          bar.buttons['close'].accessibleName())
         self.assertEqual(_style.chrome_metrics()['bar_height'],
                          bar.height())
+        self.assertLess(bar.geometry().bottom(), dock.widget().y())
 
     def test_app_config_names_the_window_it_follows(self):
         config = _gui.controller.app_config

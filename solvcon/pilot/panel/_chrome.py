@@ -119,6 +119,12 @@ class DockTitleBar(_style.PaletteStyle, QWidget):
         self._styling = False
         self._restyle()
 
+    def sizeHint(self):
+        # QDockWidget reserves the hint even when the bar has a fixed height.
+        size = super().sizeHint()
+        size.setHeight(self.height())
+        return size
+
     def set_note(self, text):
         """Say ``text`` after the title, muted, such as the window a panel
         follows."""

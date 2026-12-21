@@ -91,7 +91,7 @@ class TrackView(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFrameShape(QFrame.StyledPanel)
-        self.setMinimumSize(240, 200)
+        self.setMinimumSize(240, 180)
         self._track = None
         self._note = ""
         self._cursor = None

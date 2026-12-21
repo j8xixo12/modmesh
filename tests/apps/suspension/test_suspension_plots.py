@@ -142,8 +142,10 @@ class ReplayPlotTC(unittest.TestCase):
         plot.grab()
         return plot
 
-    def _drag(self, plot, start, end, modifier=Qt.NoModifier):
+    def _drag(self, plot, start, end, modifier=None):
         """Press at the time ``start``, move to ``end``, and release."""
+        if modifier is None:
+            modifier = Qt.KeyboardModifier.NoModifier
         rect = plot._lineplot_rect()
         mapper = plot._mapper(rect)
         low = plot.limits().ymin

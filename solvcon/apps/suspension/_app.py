@@ -74,7 +74,7 @@ class SuspensionApp(base.PilotFeature):
         self.properties = None
         self.analysis = None
         self.docks = []
-        self._hidden_docks = []
+        self._hidden_docks = {}
         #: The model tree item the properties show, ``(group, name)``, and
         #: the 3D name of its link, or None.
         self._picked = None
@@ -228,6 +228,7 @@ class SuspensionApp(base.PilotFeature):
         for panel in (self.tree, self.properties, track):
             panel.setStyleSheet(self.analysis.styleSheet())
         main = self._mgr.mainWindow
+        self._hide_other_docks()
         for title, widget, area in (
                 ("Vehicle model", self.tree, Qt.LeftDockWidgetArea),
                 ("Vehicle properties", self.properties,
@@ -259,16 +260,38 @@ class SuspensionApp(base.PilotFeature):
         self.analysis.vehicle.show_vehicles(self.session.vehicles())
         self.on_vehicle_picked(self.analysis.vehicle.vehicle.currentData())
 
+    def _hide_other_docks(self):
+        for dock in self._mgr.mainWindow.findChildren(QDockWidget):
+            if dock.windowTitle() in ('Console', 'Terminal') \
+                    and dock.isVisible():
+                self._hidden_docks.setdefault(dock, dock.size())
+                dock.hide()
+
+    def _restore_other_docks(self):
+        # Qt otherwise leaves the console as tall as the analysis panel.
+        main = self._mgr.mainWindow
+        areas = Qt.DockWidgetArea
+        for dock in main.findChildren(QDockWidget):
+            if dock not in self._hidden_docks:
+                continue
+            size = self._hidden_docks[dock]
+            dock.show()
+            if dock.isFloating():
+                continue
+            area = main.dockWidgetArea(dock)
+            if area in (areas.TopDockWidgetArea, areas.BottomDockWidgetArea):
+                main.resizeDocks([dock], [size.height()],
+                                 Qt.Orientation.Vertical)
+            elif area in (areas.LeftDockWidgetArea, areas.RightDockWidgetArea):
+                main.resizeDocks([dock], [size.width()],
+                                 Qt.Orientation.Horizontal)
+        self._hidden_docks.clear()
+
     def reset_workspace(self):
         if not self.docks:
             return
         main = self._mgr.mainWindow
-        for dock in main.findChildren(QDockWidget):
-            if dock.windowTitle() in ('Console', 'Terminal') \
-                    and dock.isVisible():
-                if dock not in self._hidden_docks:
-                    self._hidden_docks.append(dock)
-                dock.hide()
+        self._hide_other_docks()
         tree, properties, analysis, track = self.docks
         for dock, area in ((tree, Qt.LeftDockWidgetArea),
                            (track, Qt.RightDockWidgetArea),
@@ -309,9 +332,7 @@ class SuspensionApp(base.PilotFeature):
             self._corner = None
         self.frames = []
         self.active = False
-        for dock in self._hidden_docks:
-            dock.show()
-        self._hidden_docks = []
+        self._restore_other_docks()
         self.tree = self.properties = self.analysis = None
         self._shown = ()
         self._vehicle_design = None
