@@ -323,19 +323,54 @@ STEER_ZERO_RANGE = (3.0, 15.0)
 STEER_ZERO_SAMPLES = 100
 
 
+def _finite_runs(time, good=None):
+    """Yield contiguous finite slices with at least two observations."""
+    if len(time) < 2:
+        return iter(())
+    connected = ~time_gaps(time)
+    if good is not None:
+        connected &= good[1:] & good[:-1]
+    adjacent = np.empty(len(time), dtype='bool')
+    adjacent[0], adjacent[1:] = False, connected
+    starts = np.flatnonzero(connected & ~adjacent[:-1])
+    adjacent[:-1], adjacent[-1] = connected, False
+    stops = np.flatnonzero(connected & ~adjacent[1:]) + 2
+    return (slice(start, stop) for start, stop in zip(starts, stops))
+
+
+def _gps_segments(time, values):
+    """Yield groups of fixes no more than :data:`MAX_GAP` apart.
+
+    Adjacent repeats can be a held fix. Equal readings separated by blank
+    rows count as distinct updates. A wholly constant run has zero slope.
+    """
+    rows = np.flatnonzero(np.isfinite(values))
+    for span in _finite_runs(time[rows]):
+        indices = rows[span]
+        updates = (np.diff(values[indices]) != 0.) | (np.diff(indices) > 1)
+        if not updates.any():
+            yield indices
+            continue
+        fixes = indices[np.r_[True, updates]]
+        for part in _finite_runs(time[fixes]):
+            yield fixes[part]
+
+
 def _gps_rate(time, values):
-    """The time derivative of a GPS channel from its fixes: the rows that
-    repeat the last value until the next fix are left out."""
-    good = np.isfinite(values)
-    if not good.all():
-        rate = np.full_like(values, np.nan)
-        rate[good] = _gps_rate(time[good], values[good])
-        return rate
-    keep = np.concatenate([[True], np.diff(values) != 0.0])
-    if keep.sum() < 3:
-        return np.gradient(values, time)
-    return np.interp(time, time[keep], np.gradient(values[keep],
-                                                   time[keep]))
+    """Align the derivative to the log clock only between supported fixes."""
+    rate = np.full_like(values, np.nan, dtype='float64')
+    for indices in _gps_segments(time, values):
+        t, v = time[indices], values[indices]
+        # Weight adjacent slopes on the uneven clock. Differencing first
+        # keeps a constant signal exactly zero before sign normalization.
+        dt = np.diff(t)
+        slopes = np.diff(v) / dt
+        middle = ((slopes[:-1] * dt[1:] + slopes[1:] * dt[:-1])
+                  / (dt[:-1] + dt[1:]))
+        derivative = np.r_[slopes[0], middle, slopes[-1]]
+        interval = slice(indices[0], indices[-1] + 1)
+        rate[interval] = np.interp(time[interval], t, derivative)
+    return rate
 
 
 def _lowpass(time, values, window=CHECK_WINDOW):
@@ -350,22 +385,26 @@ def _lowpass(time, values, window=CHECK_WINDOW):
 
 
 def _agreement(a, b):
-    """The correlation of two signals; for a constant one, the cosine of
-    the signals themselves (their means then decide the sign)."""
-    ac, bc = a - a.mean(), b - b.mean()
-    den = math.sqrt(float(ac @ ac) * float(bc @ bc))
-    if den > 1e-12 * max(1.0, float(a @ a) * float(b @ b)):
-        return float(ac @ bc) / den
+    """Use centered correlation for a two-direction reference, else cosine."""
+    if np.any(b < 0.0) and np.any(b > 0.0):
+        ac, bc = a - a.mean(), b - b.mean()
+        den = math.sqrt(float(ac @ ac) * float(bc @ bc))
+        if den > 1e-12 * max(1.0, float(a @ a) * float(b @ b)):
+            return float(ac @ bc) / den
     den = math.sqrt(float(a @ a) * float(b @ b))
     return float(a @ b) / den if den > 0.0 else 0.0
 
 
 def _sign_agreement(time, values, reference):
     good = np.isfinite(values) & np.isfinite(reference)
-    if good.sum() < 2:
+    pairs = []
+    for idx in _finite_runs(time, good):
+        pairs.append((_lowpass(time[idx], values[idx]),
+                      _lowpass(time[idx], reference[idx])))
+    if not pairs:
         return None
-    return _agreement(_lowpass(time[good], values[good]),
-                      _lowpass(time[good], reference[good]))
+    a, b = (np.concatenate(part) for part in zip(*pairs))
+    return _agreement(a, b)
 
 
 class _Info(str):
@@ -402,7 +441,8 @@ def _steering(time, wheel, ay, speed, notes):
     of the angle sensor is the intercept b of the fit angle = a (a_y /
     V^2) + b, the angle against the path curvature, over the linear range
     (:data:`STEER_ZERO_RANGE`): a car that drives straight has no
-    curvature.  Without a speed the logged zero is kept.
+    curvature. Keep the logged zero unless the samples span both turning
+    directions, so the fit does not extrapolate to straight ahead.
     """
     wheel = _signed(time, wheel, ay, "steering angle", "a_y", notes)
     if speed is None:
@@ -414,9 +454,14 @@ def _steering(time, wheel, ay, speed, notes):
         notes.append("steering angle: too few samples in the linear range, "
                      "the logged zero is kept")
         return wheel
-    fit = np.linalg.lstsq(np.column_stack(
-        [ay[lin] / speed[lin] ** 2, np.ones(int(lin.sum()))]), wheel[lin],
-        rcond=None)[0]
+    curvature = ay[lin] / speed[lin] ** 2
+    if not curvature.min() < 0.0 < curvature.max():
+        notes.append("steering angle: need both turn directions in the "
+                     "linear range, the logged zero is kept")
+        return wheel
+    ones = np.ones(len(curvature), dtype='float64')
+    basis = np.column_stack([curvature, ones])
+    fit = np.linalg.lstsq(basis, wheel[lin], rcond=None)[0]
     notes.append(_Info(
         f"steering angle: zero offset {math.degrees(fit[1]):+.2f} deg "
         "removed (fit against the path curvature)"))
@@ -677,7 +722,7 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
         :data:`MAX_GAP` remain NaN.
     :raises ValueError: without a time or a lateral acceleration channel
     """
-    notes, selected = [], {}
+    notes, selected, raw = [], {}, {}
     log, order, time = _samples(log, notes)
 
     def channel(name):
@@ -695,6 +740,8 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
             # Unwrap before the gaps are filled: 359 deg to 1 deg is +2.
             good = np.isfinite(values)
             values[good] = np.unwrap(values[good])
+        if name in ('speed', 'bearing'):
+            raw[name] = values
         filled = _fill(time, values)
         if filled is not None:
             _, unit, source = log['columns'][j]
@@ -718,10 +765,10 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
     bearing = channel('bearing')
     if speed is not None:
         out['speed'] = speed
-        ax = _signed(time, ax, _gps_rate(time, speed), "a_x", "dV/dt",
+        ax = _signed(time, ax, _gps_rate(time, raw['speed']), "a_x", "dV/dt",
                      notes)
     if speed is not None and bearing is not None:
-        r_gps = -_gps_rate(time, bearing)
+        r_gps = -_gps_rate(time, raw['bearing'])
         out['gps_yaw_rate'] = r_gps
         ay = _signed(time, ay, speed * r_gps, "a_y",
                      "V r of the GPS bearing", notes)
@@ -745,14 +792,15 @@ def vehicle_motion(log, gyro_axes=('x', 'y', 'z'), gyro_signs=(1, 1, 1),
         c = _sign_agreement(time, out['yaw_rate'], out['gps_yaw_rate'])
         if c is None:
             notes.append("gyro yaw rate: insufficient overlap with GPS")
+        elif abs(c) < MIN_AGREEMENT:
+            notes.append(f"gyro yaw rate: weak agreement with GPS ({c:+.2f})")
         elif c < 0.0:
             notes.append(f"the gyro yaw rate opposes the GPS one "
                          f"(correlation {c:.2f}): check gyro_axes and "
                          "gyro_signs")
         else:
-            message = ("gyro yaw rate matches the GPS one "
-                       f"(correlation {c:.2f})")
-            notes.append(_Info(message) if c >= MIN_AGREEMENT else message)
+            notes.append(_Info("gyro yaw rate matches the GPS one "
+                               f"(correlation {c:.2f})"))
     if rates:
         notes.append(f"gyro axes (device axes along vehicle x, y, z): "
                      f"{gyro_axes}, signs {gyro_signs} (assumed)")

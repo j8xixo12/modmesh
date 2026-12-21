@@ -96,6 +96,189 @@ def test_one_second_interpolation_keeps_real_gaps(tmp_path):
     np.testing.assert_allclose(motion['ay'], [0., 1., 2., 3., np.nan, 5.])
 
 
+@pytest.mark.parametrize('sign', [1, -1])
+def test_longitudinal_sign_uses_absolute_agreement(tmp_path, sign):
+    path = tmp_path / 'acc.csv'
+    path.write_text('time (s),speed (m/s),longitudinal_acc (m/s^2),'
+                    'lateral_acc (m/s^2)\n'
+                    + ''.join(f'{t},{v},{sign * a},0\n' for t, v, a in
+                              zip(range(3), [1, 4.5, 7], [1, 2, 3])))
+    log = rc.read_csv(path)
+    np.testing.assert_allclose(rc.vehicle_motion(log)['ax'], [1, 2, 3])
+    np.testing.assert_allclose(
+        rc.driver_channels(log)['data']['longitudinal_acc'],
+        sign * np.array([1, 2, 3], dtype='float64'))
+
+
+@pytest.mark.parametrize('lateral_sign', [1, -1])
+@pytest.mark.parametrize('steering_sign', [1, -1])
+def test_one_direction_lateral_and_steering(tmp_path, lateral_sign,
+                                            steering_sign):
+    path = tmp_path / 'turn.csv'
+    path.write_text(
+        'time (s),speed (m/s),bearing (deg),lateral_acc (m/s^2),'
+        'steering_angle (deg)\n'
+        + ''.join(f'{t},10,{bearing},{lateral_sign * ay},'
+                  f'{steering_sign * wheel}\n'
+                  for t, bearing, ay, wheel in zip(
+                      range(3), [30, 10, 0], [1, 2, 3], [30, 20, 10])))
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(np.degrees(motion['gps_yaw_rate']),
+                               [20, 15, 10])
+    np.testing.assert_allclose(motion['ay'], [1, 2, 3])
+    np.testing.assert_allclose(np.degrees(motion['steering_wheel']),
+                               [30, 20, 10])
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_steady_turn_is_not_a_steering_zero(tmp_path, sign):
+    path = tmp_path / 'turn.csv'
+    path.write_text('time (s),speed (m/s),lateral_acc (m/s^2),'
+                    'steering_angle (deg)\n'
+                    + ''.join(f'{k / 50},21,{sign * 2.5},12.25\n'
+                              for k in range(150)))
+    log = rc.read_csv(path)
+    motion = rc.vehicle_motion(log)
+    np.testing.assert_allclose(np.degrees(motion['steering_wheel']),
+                               sign * 12.25)
+    np.testing.assert_allclose(
+        np.degrees(rc.driver_channels(log)['data']['steering']), 12.25)
+    assert any("both turn directions" in note for note in motion['notes'])
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_one_direction_braking(tmp_path, sign):
+    path = tmp_path / 'braking.csv'
+    path.write_text(
+        'time (s),speed (m/s),longitudinal_acc (m/s^2),'
+        'lateral_acc (m/s^2)\n'
+        + ''.join(f'{t},{v},{sign * a},0\n' for t, v, a in
+                  zip(range(3), [10, 6.5, 4], [-1, -2, -3])))
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(motion['ax'], [-1, -2, -3])
+
+
+@pytest.mark.parametrize('rows, expected', [
+    ('0,0\n1,5\n4,100\n5,95\n', [-5, -5, 5, 5]),
+    ('0,0\n1,5\n2,\n3,\n4,100\n5,95\n',
+     [-5, -5, np.nan, np.nan, 5, 5]),
+    ('0,0\n2,5\n4,100\n', [np.nan, np.nan, np.nan]),
+])
+def test_gps_yaw_does_not_cross_missing_or_gaps(tmp_path, rows, expected):
+    path = tmp_path / 'bearing.csv'
+    path.write_text('time (s),bearing (deg),speed (m/s),'
+                    'lateral_acc (m/s^2)\n'
+                    + ''.join(line + ',10,0\n'
+                              for line in rows.strip().splitlines()))
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(np.degrees(motion['gps_yaw_rate']), expected,
+                               atol=1e-12)
+
+
+def test_gps_signs_with_faster_can_rows_between_fixes(tmp_path):
+    path = tmp_path / 'interleaved.csv'
+    path.write_text('time (s),bearing (deg),speed (m/s),'
+                    'longitudinal_acc (m/s^2),lateral_acc (m/s^2)\n'
+                    '0,,,-1,-2\n0.1,1,20,-1,-2\n0.2,,,-1,-2\n'
+                    '0.6,358,20.5,-1,-2\n0.8,,,-1,-2\n1.6,352,21.5,-1,-2\n'
+                    '2,,,-1,-2\n2.6000001,30,5,-1,-2\n2.7,,,-1,-2\n')
+    log = rc.read_csv(path)
+    motion = rc.vehicle_motion(log)
+    np.testing.assert_allclose(np.degrees(motion['gps_yaw_rate']),
+                               [np.nan, 6, 6, 6, 6, 6, np.nan, np.nan, np.nan])
+    np.testing.assert_allclose(motion['ax'], 1.)
+    np.testing.assert_allclose(motion['ay'], 2.)
+    driver = rc.driver_channels(log)['data']
+    np.testing.assert_equal(driver['lateral_acc'], -2.)
+    np.testing.assert_equal(driver['longitudinal_acc'], -1.)
+    expected = [np.nan, 20., np.nan, 20.5, np.nan, 21.5, np.nan, 5., np.nan]
+    np.testing.assert_equal(driver['speed'], expected)
+
+
+def test_equal_bearings_at_separate_gps_updates(tmp_path):
+    path = tmp_path / 'stationary.csv'
+    path.write_text('time (s),bearing (deg),speed (m/s),lateral_acc (m/s^2)\n'
+                    '0,10,20,0\n0.25,,20,0\n0.5,10,20,1\n0.75,,20,2\n'
+                    '1,5,20,3\n1.25,,20,3\n1.5,0,20,3\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(np.degrees(motion['gps_yaw_rate']),
+                               [0., 2.5, 5., 7.5, 10., 10., 10.], atol=1e-12)
+    np.testing.assert_equal(motion['ay'], [0., 0., 1., 2., 3., 3., 3.])
+
+
+@pytest.mark.parametrize('first', ['', '0,19,15,,\n0.25,19,15,,\n'],
+                         ids=['two fixes', 'three fixes'])
+def test_held_tail_cannot_set_acceleration_signs(tmp_path, first):
+    path = tmp_path / 'held.csv'
+    path.write_text('time (s),speed (m/s),bearing (deg),'
+                    'longitudinal_acc (m/s^2),lateral_acc (m/s^2)\n'
+                    + first + '0.5,20,10,,\n0.75,20,10,,\n1,21,5,,\n'
+                    '1.25,21,5,-1,-2\n1.5,21,5,-1,-2\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    yaw = np.degrees(motion['gps_yaw_rate'])
+    np.testing.assert_allclose(yaw[:-2], 10.)
+    np.testing.assert_equal(yaw[-2:], np.nan)
+    np.testing.assert_equal(motion['ax'][-2:], -1.)
+    np.testing.assert_equal(motion['ay'][-2:], -2.)
+    assert sum('insufficient overlap' in n for n in motion['notes']) == 2
+
+
+def test_held_gap_cannot_set_acceleration_signs(tmp_path):
+    path = tmp_path / 'held_gap.csv'
+    path.write_text('time (s),speed (m/s),bearing (deg),'
+                    'longitudinal_acc (m/s^2),lateral_acc (m/s^2)\n'
+                    + ''.join(f'{t},20,45,-1,-2\n'
+                              for t in (0, 0.5, 1, 1.5, 2))
+                    + '2.25,21,40,-1,-2\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_equal(motion['gps_yaw_rate'], np.nan)
+    np.testing.assert_equal(motion['ax'], -1.)
+    np.testing.assert_equal(motion['ay'], -2.)
+
+
+def test_held_gap_preserves_neighboring_one_second_slopes(tmp_path):
+    path = tmp_path / 'held_gap_neighbors.csv'
+    path.write_text('time (s),speed (m/s),bearing (deg),'
+                    'longitudinal_acc (m/s^2),lateral_acc (m/s^2)\n'
+                    '0,22,40,-1,-2\n0.5,22,40,-1,-2\n'
+                    '1,21,45,-1,-2\n1.5,21,45,-1,-2\n'
+                    '2,21,45,-1,-2\n2.5,21,45,-1,-2\n'
+                    '3,21,45,-1,-2\n3.25,20,55,-1,-2\n'
+                    '3.75,20,55,-1,-2\n4.25,19,65,-1,-2\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(
+        np.degrees(motion['gps_yaw_rate']),
+        [-5, -5, -5, np.nan, np.nan, np.nan, np.nan, -10, -10, -10],
+        atol=1e-12)
+    np.testing.assert_equal(motion['ax'], -1.)
+    np.testing.assert_equal(motion['ay'], -2.)
+
+
+def test_constant_reference_cannot_set_signs_on_irregular_clock(tmp_path):
+    path = tmp_path / 'steady.csv'
+    path.write_text('time (s),speed (m/s),bearing (deg),yaw_rate (deg/s),'
+                    'longitudinal_acc (m/s^2),lateral_acc (m/s^2)\n'
+                    '0,20,45,-2,1,-1\n0.01,20,45,-2,1,-1\n1,20,45,-2,1,-1\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_equal(motion['gps_yaw_rate'], 0.)
+    np.testing.assert_equal(motion['ax'], 1.)
+    np.testing.assert_equal(motion['ay'], -1.)
+    for key in ('a_x', 'a_y', 'gyro yaw rate'):
+        assert any(note.startswith(key) and 'weak' in note
+                   for note in motion['notes'])
+
+
+def test_sign_check_requires_contiguous_overlap(tmp_path):
+    path = tmp_path / 'overlap.csv'
+    path.write_text('time (s),bearing (deg),speed (m/s),'
+                    'lateral_acc (m/s^2)\n'
+                    '0,0,10,1\n1,5,10,\n'
+                    '3,100,10,\n4,95,10,-1\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_equal(motion['ay'], [1, np.nan, np.nan, -1])
+    assert any('a_y: insufficient overlap' in n for n in motion['notes'])
+
+
 def test_reads_csv_v3():
     log = rc.read_csv(os.path.join(DATA, 'session_v3.csv'))
     assert 3 == log['format']
@@ -152,7 +335,7 @@ def _write_phone_and_can_log(path):
     v = 25.0 + 0.0 * t
     r = 0.25 * np.sin(2.0 * math.pi * t / 12.0)
     bearing = (40.0 - np.degrees(np.cumsum(r) * 0.02)) % 360.0
-    fixes = np.cumsum(rng.uniform(1.0, 3.0, t.size))
+    fixes = np.cumsum(rng.integers(1, 4, t.size))
     fixes = np.concatenate([[0.0], fixes[fixes < t[-1]]])
     last = np.searchsorted(fixes, t, side='right') - 1
     held = bearing[np.round(fixes[last] / 0.02).astype(int)]
@@ -184,7 +367,10 @@ def test_a_held_bearing_and_two_sources():
     assert "lateral_acc: 2 columns (calc, 200: canbus); using 200: canbus" \
         in notes
     np.testing.assert_allclose(m['ay'], ay, atol=1e-4)
-    # The GPS rates come from the fixes: the sign checks agree.
+    # One-second fixes must cover both turn directions despite the gaps.
+    yaw = m['gps_yaw_rate']
+    assert np.nanmin(yaw) < 0.0 < np.nanmax(yaw)
+    assert (np.diff(np.flatnonzero(np.isfinite(yaw))) > 1).any()
     found = re.search(r"a_y sign from V r of the GPS bearing \(agreement "
                       r"([0-9.]+)\)", notes)
     assert found and float(found.group(1)) > 0.9, notes
