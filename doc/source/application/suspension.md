@@ -26,8 +26,9 @@ vehicle model are outside this plan.
 
 ### Eight stages
 
-Stages 1 to 3 form the V0.1 target. Stages 4 to 8 describe future work.
-Each stage has a check that must pass before relying on the next analysis.
+Stages 1 to 3 form V0.1. The **Analyze** menu adds stages 4 to 8.
+The checks below include field validation. Synthetic checks alone do
+not establish accuracy on a particular vehicle.
 
 1. **RaceChrono channels.** Read v3 and older CSV exports on one sorted,
    deduplicated time base. Keep the lap spans, source and unit of each
@@ -87,6 +88,208 @@ Each stage has a check that must pass before relying on the next analysis.
    against held-out manoeuvres, then laps, with measured uncertainties and
    a specified driver or path-following policy. Only consider predicted
    lap times after validation of the tires, road, powertrain and controls.
+
+## Using Analyze
+
+Open **App > Vehicle suspension**. The **Analyze** menu is beside the
+task tabs. Each window uses a snapshot. Reopen it after changing the
+vehicle, setup, log, reference lap, speed source or saved runs.
+
+### Corners
+
+In **Driving**, open a CSV and select a complete interior **Ref** lap
+with GPS. Choose **Analyze > Corners**. Use Turn 1 or enter a name and
+press **Add**. Right-click the reference path at entry, apex and exit,
+in order. Select a gate again to move it. Zoom with the wheel and drag
+to pan. Gates last until the window closes. Check only clean laps,
+including the reference if wanted. Leave out traffic, pit, warm-up and
+incomplete laps. The log alone cannot identify all of them.
+
+After placing the gates, use **Fit corner** or **Full map**, then **Play**,
+the playback rate and the slider to compare equal elapsed time from entry.
+Dots stop at each exit. The lap list shows speed, steering wheel, pedals,
+throttle, drift and device Z rate when available. Angles and rates are
+interpolated; pedal and throttle positions are held between samples. `--`
+means unavailable. Device Z need not be vehicle yaw. Approximate apex and
+exit gaps appear only when GPS timing uncertainty ranges do not overlap.
+
+Gate times are interpolated crossings in lap seconds. Each gate extends
+15 m to either side. Review the map for adjacent turns. Multiple crossings,
+direction errors over 60 degrees, wrong order, fragments, file edges and
+gaps over one second can exclude a lap. A single spurious crossing can
+still pass these checks. Gates cannot span the lap boundary.
+
+Brake onset, release and pedal pickup use transitions at zero percent
+and are timed from entry. Peak deceleration assumes negative logged ax.
+The trail braking proxy counts time before the apex with positive brake
+position and at least 5 degrees of steering magnitude. Corrections count
+pairs of reversals with 3 degrees of hysteresis. Review sensor offsets
+before interpreting either. Spread uses the median and median absolute
+deviation of available observations. Positive lateral offsets are left.
+They require matching GPS accuracy data and separation larger than the
+sum of both laps' worst reported uncertainties.
+
+### Dampers and tires
+
+Run **Log replay > Calculate motion**, then **Analyze > Dampers**.
+Select a corner to compare wheel travel with shaft shortening from the
+start. Click or drag a time plot or move the sample slider. The cursors
+follow the visible **Log replay** for this result. Seeking a damper sample
+pauses that replay at the nearest saved 3D pose. A later run leaves the
+old window independent. The histogram counts records by shaft velocity.
+Positive shaft velocity and tension mean rebound. Damper work
+integrates force times velocity at record cadence; short stop events may
+be missed. Negative clearance means stop penetration. Axle transfer is
+half the right minus left load. Zero model load does not prove wheel lift.
+Optional `shaft_travel_fl`, `damper_travel_fl` or `wheel_travel_fl`
+channels (also `fr`, `rl`, `rr`) use m or mm, positive bump. Compare
+travel relative to the first overlap and inspect gyro channels if present.
+Gyro statistics require at least two finite measurements during the run.
+The lag search uses only overlapping samples and requires at least half
+of the pairs available at zero lag. Positive lag means the model leads.
+
+**Analyze > Tires** separates the current whole log from saved **Setup
+A/B** runs. In **Current driving log**, hover a trace or use the slider
+to inspect the same log sample on all four wheel cards. Wheel speed,
+optional tire pressure and temperature come from the log. Optional drift
+and acceleration traces appear when available;
+`--` and gaps indicate missing data, including time gaps. **Sources and
+statistics** shows valid counts, original units and import notes.
+Set track widths and confirm the device Z axis and yaw sign to subtract yaw
+rate times track from right minus left wheel speed. Steering, rolling
+radii and timing also affect this residual. It cannot measure tire slip.
+The acceleration demand `hypot(ax, ay)` comes from the two recorded
+accelerations. It cannot establish grip reserve.
+The saved pair shows load variation and equivalent static deflection.
+The sensitivity table averages the sum of `(Fz / 4000 N)^p` over time,
+varying the exponent and a relative front weight. A reversal means the
+ranking depends on assumptions. These fixed-load scenarios only bracket
+possible effects of temperature and pressure. Rerun the solver to study
+changes to vertical stiffness. Absolute reserve requires measured tire data.
+
+### Virtual tests
+
+Choose **Analyze > Virtual tests** without a log. Select step steer,
+steady circle, straight braking, slalom or road disturbance. Run A,
+change one axle setting in the window and compare B. Changing the case
+clears both results. Use **Response** to choose roll, a wheel load or a
+dynamic channel. Hover on a curve to see A, B and the signed B minus A
+at the nearest sample. The peak reports the largest absolute difference
+and its location. Steady circle lists the values at each tested lateral
+acceleration. The dynamic cases start at 15 m/s in the design
+pose and can diverge in speed. The road plates use nominal speed and
+ignore slope. The circle solves equilibrium at prescribed lateral demand
+for a 100 m radius at 15 m/s. It does not integrate a circular path.
+
+### Free driving
+
+Choose a unique **Driving > Ref** and speed source, then **Analyze >
+Free driving**. Start on a straight. Set the window in lap seconds,
+steering sign, logged zero in degrees, ratio and pedal gains. Press
+**Run** or **Stop**. Start with four seconds before trying a full lap
+(up to 600 s). Missing edges and gaps over one second prevent a run.
+In **Lap and setup**, click a preview to set the start, Shift-drag to
+select a window, or use **Full lap** when available. Wheel zooms and
+double-click resets the preview. The setup is the snapshot at opening.
+The sign hint compares the wheel angle with changes in GPS heading
+at half-second intervals across the lap. It needs turns in both directions
+and absolute correlation above 0.5. Verify the sign yourself. The hint
+does not change the controls. Reported GPS accuracy, when available
+from the same source, excludes alignment and heading errors.
+Accelerator position falls back to throttle. Absent pedal channels imply
+zero demand with a note. Check for missing or suspect channels first.
+
+The open-loop driver plays the recorded controls with no path or speed
+feedback. Only the initial speed is imposed. The car starts at design
+height, moving straight. The driver samples the controls at intervals of
+at most 10 ms. Steering maps to rack travel through a linearized linkage
+gain. A cubic spline drives the rack between samples. A request beyond
+60 mm in either direction, even between samples, stops the run at setup.
+Drive requests rear tire Fx/Fz and braking subtracts demand on all tires.
+The first force evaluation includes both pedals. Each integration stage
+uses the linearly interpolated demands at its own time.
+
+The model assumes a flat road and omits powertrain dynamics, drag and ABS.
+GPS is aligned by the first 0.25 s chord. Compare speed and position RMS
+errors on the input clock and inspect endpoint drift. Resampling does not
+improve GPS accuracy. A small heading error can grow into a large position
+error over a lap. Use short windows to inspect the modeled response, and
+use **Corners** to compare recorded lines and segment times.
+Use independent manoeuvres and then separate laps with known measurement
+uncertainties before trusting predictions. No modified lap time is inferred.
+
+If integration fails after enough valid samples, a partial run shows its
+stop reason and failure time. Playback and errors cover only the retained
+interval. An early failure may leave no result; **Stop** cancels the run.
+In **Path and inputs**, right-click near either path to seek; at a crossing
+use the time plots instead. Click or drag a time plot to seek, Shift-drag
+to zoom, Ctrl-drag to pan and double-click to reset.
+
+**Motion and tires** synchronizes the player, tire cards and traces. Play
+or press Space, drag the slider, change playback speed, or use **Jump to**
+for sampled peaks and first events. Select a trace and a full-run or
+5, 15 or 30 second window; click or drag the trace to seek. On the 2D map,
+teal is MBS, dashed amber is GPS, white is model heading and pink is
+model velocity direction. Use **Follow MBS** or **Follow GPS** to zoom in
+on either position at the same time. **Overview** fits both paths. When
+the paths diverge, use the **GPS separation (m)** trace or jump to the
+largest sampled separation. Switching the map leaves the model pose,
+tire forces and time unchanged.
+
+**Show 3D**, when available, displays the vehicle pose; **Top**
+and **Iso** set the view and **Body** toggles the imported or schematic
+body. The front angles include toe. Turn on **Slip** to see the heading of
+each wheel in amber. The pink line and its end dot show the modeled
+direction of travel at the contact patch, even if the wheel moves
+backward in a spin. **Top** shows the angle between them at true scale.
+There is no pink line without load or a known direction of motion.
+
+Each tire card shows model load, forces, wheel angle, lateral slip and
+longitudinal slip ratio. Logged wheel speed, when available, is separate
+from these estimates. Optional logged pressure, temperature, drift and
+device Z appear as traces only when usable; missing readings remain gaps.
+Select yaw, roll, pitch, yaw rate, sideslip or rack travel to inspect the
+model response and steering input. Yaw is continuous through full turns.
+Positive pitch is nose down. Trace colors identify FL, FR, RL and RR.
+Tire status colors show model utilization: teal below 90%, amber from
+90%, red at 100%, model lift, lock, spin or lateral peak, and gray when
+unavailable.
+
+Lateral slip uses the signed lateral component of the contact velocity
+(positive left) and the absolute longitudinal component. It matches the
+angle from amber to pink during forward motion. The force slip angle
+may include relaxation. The modeled longitudinal slip ratio is positive
+for drive and negative for braking.
+The force circle normalizes Fx and Fy by their load-dependent model peaks.
+Utilization is the resulting ellipse norm. It cannot measure grip reserve.
+LIFT, LOCK, SPIN and SAT describe model states. Confirming any of these
+events on the car requires independent measurements.
+Motion is sampled near 50 Hz, with up to two additional lift or unmet
+longitudinal-demand transitions per interval. Lock, spin and lateral
+peak flags and the jump list are evaluated at saved samples, so brief
+events can be missed.
+
+The same analyses work without Qt. For example, with `log` from
+`racechrono.read_csv`, a tuned `vehicle` and a unique lap number `ref`:
+
+```python
+from solvcon import multibody as mbs
+from solvcon.multibody.suspension import free_driving as fd
+
+lap = fd.reference_lap(log, ref)
+record = fd.window(lap, start=1, duration=4)
+run = fd.simulate(mbs, vehicle, **record['inputs'], ratio=15)
+errors = fd.comparison(record, run)
+```
+
+The ratio here is an assumption. For custom controls pass `time` (s from
+zero), `steering` (wheel radians, positive left), `drive` and `brake`
+(fractions) and initial `speed` (m/s) directly to `fd.simulate`.
+Use `corners.Session(log, ref).compare(indices, numbers)` with three
+interior reference GPS fix indices and selected lap numbers. Replay
+results include `dampers`. See `tire_analysis.recorded`,
+`tire_analysis.sensitivity` and `virtual_tests.compare` for the other
+headless entry points in `solvcon.multibody.suspension`.
 
 ## V0.1 comparison rules
 
@@ -187,6 +390,17 @@ proportion to normal load and splits longitudinal force by brake bias or
 drive split. It uses mean speed for lateral damping. A friction warning
 does not clip the imposed demand. The tire slip curve cannot change the
 prescribed acceleration or the recorded line.
+
+In **Log replay**, choose the **Top** view and enable **Tire guides** to
+compare the front wheel directions (amber arrows) to straight ahead
+(white dashes). FL and FR include toe. Rack travel follows a cubic spline
+through the steering samples. The requested wheel angle uses that travel
+and the linearized gain. **Imposed demand** shows each
+wheel's assigned forces in the rig axes (Fx forward, Fy left), the model
+wheel load Fz and the ratio to an assumed force ellipse at that load.
+Hover over the readout for force splits and friction coefficients.
+`N/A` means no load or no known limit. Demand can exceed 100% because
+the rig still applies those forces. This cannot establish tire slip.
 
 Starting in a turn applies the first recorded acceleration and steering
 input immediately. If the first equilibrium solve fails, a half-load pose
