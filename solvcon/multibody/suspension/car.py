@@ -302,7 +302,7 @@ def corner_models(mbs, vm, gravity=9.81):
 def build(mbs, vm, lateral_acceleration=0.0, gravity=9.81, side_forces=None,
           steer_func=None, dt=1e-3, speed=0.0, with_slip=False, models=None,
           support=(SOFT_SUPPORT, SOFT_SUPPORT), support_damping=(0.0, 0.0),
-          patch_support=None):
+          patch_support=None, *, road_height=(None, None), longitudinal=None):
     """Build the vehicle at its design pose.
 
     :param lateral_acceleration: a_y (m/s^2) of the D'Alembert load
@@ -327,9 +327,17 @@ def build(mbs, vm, lateral_acceleration=0.0, gravity=9.81, side_forces=None,
         (N s/m) of each tire at its contact patch, front and rear: ((k_f,
         c_f), (k_r, c_r)); it holds the patch on the road sideways (the
         tire carcass and its slip) for a rig without slip forces
+    :param road_height: front and rear road height drives (m), None for level
+    :param longitudinal: optional front and rear Fx/Fz demands for slip tires,
+        constants or drive functions starting at t=0
     :return: (system, handles) with ``corners``, ``tires``, ``models``,
         ``chassis``, ``arbs``
     """
+    if longitudinal is not None and not with_slip:
+        raise ValueError("Longitudinal demand requires slip tires")
+    if len(road_height) != 2 or (
+            longitudinal is not None and len(longitudinal) != 2):
+        raise ValueError("Specify drives for the front and rear axles")
     models = models or corner_models(mbs, vm, gravity)
     field = [0.0, -float(lateral_acceleration), -float(gravity)]
     s = mbs.DynamicsSystem(dt)
@@ -379,9 +387,12 @@ def build(mbs, vm, lateral_acceleration=0.0, gravity=9.81, side_forces=None,
         tire = mbs.create_tire(ground, c.upright, list(model.spin_axis),
                                model.wheel_radius + deflection, model.tire_k,
                                model.tire_c, road_z=0.0,
+                               road_height=road_height[0 if front else 1],
                                magic_formula=(vm.tire(front) if with_slip
                                               else None),
                                relaxation_length=vm.relaxation_length)
+        if longitudinal is not None:
+            mbs.set_tire_longitudinal(tire, longitudinal[0 if front else 1])
         s.Add(tire)
         out["tires"][name] = tire
         if patch_support is not None:
@@ -427,6 +438,9 @@ def build(mbs, vm, lateral_acceleration=0.0, gravity=9.81, side_forces=None,
             ground, chassis, list(cg), Z, k.tolist(), c.tolist())
         s.Add(out["chassis_support"])
     s.init()
+    if with_slip and vm.relaxation_length > 0:
+        for tire in out["tires"].values():
+            mbs.commit_tire(tire)
     return s, out
 
 
