@@ -97,6 +97,20 @@ def patch_support(vm, speed):
     return tuple((0.0, c / speed) for c in vm.cornering_stiffness)
 
 
+def _tire_demand(tires, loads, fx, fy, brake_bias, drive_split):
+    """Compare imposed rig forces with tire axes aligned to the rig."""
+    mx = np.full(loads.shape, np.nan, dtype='float64')
+    my = np.full(loads.shape, np.nan, dtype='float64')
+    for i, j in zip(*np.nonzero(loads > 0)):
+        mx[i, j], my[i, j] = tires[j // 2].friction(loads[i, j])
+    valid = (mx > 0) & (my > 0)
+    ratio = np.full(loads.shape, np.nan, dtype='float64')
+    ratio[valid] = np.hypot(fx[valid] / (mx[valid] * loads[valid]),
+                            fy[valid] / (my[valid] * loads[valid]))
+    return dict(fx=fx, fy=fy, ratio=ratio, mu_x=mx, mu_y=my,
+                brake_bias=brake_bias, drive_split=drive_split)
+
+
 def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
                         brake_bias=0.6, drive_split=0.0, pose_dt=0.02,
                         smooth=0.0, record_dt=None, speed=20.0, rack=None,
@@ -127,6 +141,13 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         ``roll_rate`` and ``pitch_rate`` (rad/s about the chassis x and
         y), ``travel`` (m, (n, 4) wheel travel to the body from the start,
         + bump, :data:`car.CORNERS` order), ``loads`` (N, (n, 4)),
+        ``tire_demand`` with imposed ``fx`` (+ forward), ``fy`` (+ left)
+        in N, load-dependent ``mu_x``, ``mu_y`` and ``ratio`` (all shaped
+        like ``loads``), plus ``brake_bias`` and ``drive_split``. Forces
+        use the loads entering the step. The ratio uses the resulting Fz
+        and is the ellipse norm with axes mu_x Fz and mu_y Fz aligned to
+        the rig even under steer. It is NaN without load. Values above 1
+        do not establish grip or slip and never limit the imposed forces.
         ``dampers`` (see :func:`dampers.metrics`),
         ``support`` (horizontal support force magnitude, N), ``yaw_moment``
         (rig torque on the chassis about global z, N m, including damping),
@@ -209,6 +230,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     uprights = {h["corners"][name].nums["upright"]: name
                 for name in car.CORNERS}
     total = sum(mass for _, mass in h["bodies"])
+    fx_applied, fy_applied = np.empty((2, 4), dtype='float64')
 
     def loads():
         return np.array([float(mbs.get_tire_state(h["tires"][name])
@@ -232,6 +254,7 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
                 front = name.startswith("front")
                 fy = total * a_y * fz[k] / weight
                 fx = 0.5 * total * a_x * (share if front else 1.0 - share)
+                fx_applied[k], fy_applied[k] = fx, fy
                 spin = rot(quat[num]) @ models[name].spin_axis
                 down = np.array([0.0, 0.0, -1.0]) + spin[2] * spin
                 down /= np.linalg.norm(down)
@@ -294,7 +317,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
     pose_every = max(1, round(pose_dt / dt))
     rec = {"time": [], "ax": [], "ay": [], "rack": [], "roll": [],
            "pitch": [], "heave": [], "roll_rate": [], "pitch_rate": [],
-           "travel": [], "loads": [], "support": [], "yaw_moment": []}
+           "travel": [], "loads": [], "support": [], "yaw_moment": [],
+           "fx": [], "fy": []}
     poses, pose_times, states = [], [], []
     last_record_pose = None
     # At 2 ms per step, 1e-8 of a step covers the rounding of a duration
@@ -346,6 +370,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             rec["pitch_rate"].append(float(w[1]))
             rec["travel"].append(corner_offsets(pos, quat) - travel0)
             rec["loads"].append(fz)
+            rec["fx"].append(fx_applied.copy())
+            rec["fy"].append(fy_applied.copy())
             states.append(dampers.sample(mbs, h))
             sup = mbs.get_force_element_loads(h["chassis_support"])
             rec["support"].append(float(np.linalg.norm(
@@ -367,6 +393,9 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
         poses.append(last_record_pose)
         pose_times.append(rec["time"][-1])
     out: dict = {k: np.array(v, dtype='float64') for k, v in rec.items()}
+    out["tire_demand"] = _tire_demand(
+        vm.tires, out["loads"], out.pop("fx"), out.pop("fy"),
+        brake_bias, drive_split)
     out["dampers"] = dampers.metrics(out["time"], out["loads"], states)
     out["yaw_stiffness"] = stiffness[1]
     out["expected_records"] = steps // every + 1
