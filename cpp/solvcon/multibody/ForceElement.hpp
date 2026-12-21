@@ -313,9 +313,16 @@ public:
     void set_magic_formula(MagicFormulaTire const & model) { m_mf = model; }
     /// The relaxation length (m) of the slip angle; 0 turns the lag off.
     void set_relaxation_length(double length);
-    /// Longitudinal force demand F_x / F_z along the travel of the wheel
-    /// (+ drive, - brake), for either sense of the spin axis.
-    void set_longitudinal(double ratio) { m_fx_ratio = ratio; }
+    /**
+     * Request a constant longitudinal force along the direction of travel.
+     * @param ratio F_x / F_z, positive for drive and negative for braking, for either sense of the spin axis.
+     */
+    void set_longitudinal(double ratio) { m_fx_demand = DriveFunction::parameter(ratio); }
+    /**
+     * Request a longitudinal force at each integration stage.
+     * @param ratio F_x / F_z as a function of time in seconds, positive for drive and negative for braking.
+     */
+    void set_longitudinal(DriveFunction const & ratio) { m_fx_demand = ratio; }
     /// Store the lagged slip angle at the end of an accepted step.
     void commit();
     void compute() override;
@@ -326,6 +333,8 @@ public:
     double force_slip_angle() const { return m_alpha_force; }
     double lateral_force() const { return m_fy; }
     double longitudinal_force() const { return m_fx; }
+    /// @return Requested F_x / F_z before limiting at the last evaluation, including during loss of contact.
+    double longitudinal_demand() const { return m_fx_ratio; }
     /// Normal deflection (m); negative when the tire is off the road.
     double deflection() const { return m_deflection; }
     bool in_contact() const { return m_fz > 0.0; }
@@ -347,6 +356,7 @@ private:
     double m_deflection = 0.0;
     std::optional<MagicFormulaTire> m_mf;
     double m_relaxation = 0.0;
+    DriveFunction m_fx_demand = DriveFunction::parameter(0.0);
     double m_fx_ratio = 0.0;
     bool m_committed = false;
     double m_alpha_committed = 0.0;

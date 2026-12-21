@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <solvcon/buffer/pymod/SimpleArrayCaster.hpp>
@@ -872,13 +873,15 @@ void wrap_factories(py::module & mod)
             d["force_slip_angle"] = tire->force_slip_angle();
             d["lateral_force"] = tire->lateral_force();
             d["longitudinal_force"] = tire->longitudinal_force();
+            d["longitudinal_demand"] = tire->longitudinal_demand();
             mb::Vector3 const p = tire->point_j();
             d["contact"] = std::vector<double>{p[0], p[1], p[2]};
             return d;
         },
         py::arg("tire"),
         "Normal force (N), normal deflection (m), contact flag, slip angle (rad), and contact "
-        "point of a tire at the last evaluation.");
+        "point of a tire at the last evaluation. longitudinal_demand is the requested F_x/F_z "
+        "before limiting, even when unloaded.");
     mod.def(
         "commit_tire",
         [](mb::ForceElementPtr const & fe)
@@ -894,18 +897,20 @@ void wrap_factories(py::module & mod)
         "Store the lagged slip angle of a tire at the end of an accepted step (relaxation).");
     mod.def(
         "set_tire_longitudinal",
-        [](mb::ForceElementPtr const & fe, double ratio)
+        [](mb::ForceElementPtr const & fe, std::variant<double, mb::DriveFunction> const & ratio)
         {
             auto tire = std::dynamic_pointer_cast<mb::TireForce>(fe);
             if (!tire)
             {
                 throw py::type_error("set_tire_longitudinal: not a tire");
             }
-            tire->set_longitudinal(ratio);
+            std::visit([&](auto const & value)
+                       { tire->set_longitudinal(value); },
+                       ratio);
         },
         py::arg("tire"),
         py::arg("ratio"),
-        "Longitudinal force demand F_x/F_z of a tire (+ drive, - brake). With a Magic Formula "
+        "Longitudinal force demand F_x/F_z (+ drive, - brake) as a constant or DriveFunction. With a Magic Formula "
         "the demand sets the slip ratio (combined slip); otherwise it is capped at mu and the "
         "side force keeps the rest of the friction circle.");
     mod.def(

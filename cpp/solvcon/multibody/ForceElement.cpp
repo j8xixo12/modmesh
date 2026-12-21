@@ -369,6 +369,9 @@ void TireForce::commit()
 
 void TireForce::compute()
 {
+    double rd, rdd;
+    m_fx_demand.eval(m_time, m_fx_ratio, rd, rdd);
+
     Vector3 const & rw = m_body_j->position();
     Vector3 const & wj = m_body_j->angular_velocity();
     Vector3 const s = transpose_mul(m_body_j->tbi(), m_spin);

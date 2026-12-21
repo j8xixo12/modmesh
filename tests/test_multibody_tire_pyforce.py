@@ -216,6 +216,52 @@ def test_longitudinal_demand_of_the_magic_formula_tire(mbs):
     assert loads["force_j"][1] == pytest.approx(locked[1], rel=1e-9)
 
 
+@pytest.mark.parametrize("integrator", ["rk4", "rk45"])
+@pytest.mark.parametrize("use_magic", [False, True])
+def test_longitudinal_ramp_impulse(mbs, integrator, use_magic):
+    dt, mass = 0.01, 20.0
+    s = mbs.DynamicsSystem(dt)
+    g = mbs.create_ground(0)
+    center = [0, 0, R - 0.01]
+    w = mbs.create_mobilized_body_quat(1, center, Z, Z, [1, 0, 0, 0], Z, Z,
+                                       mass, [0.5, 0.8, 0.5], Z, Z)
+    s.Add(g)
+    s.Add(w)
+    axis = [1, 0, 0]
+    s.Add(mbs.create_joint(2, center, Z, Z, Z, axis, axis, g, w))
+    mf = magic_formula(mbs) if use_magic else None
+    tire = mbs.create_tire(g, w, [0, 1, 0], R, 2e5, c_alpha=5e4, mu=1.0,
+                           magic_formula=mf)
+    s.Add(tire)
+    ramp = mbs.DriveFunction.table([0.0, dt], [0.0, 0.6])
+    mbs.set_tire_longitudinal(tire, ratio=ramp)
+    s.set_integrator(integrator)
+    s.init()
+    s.solve()
+
+    # At fixed deflection the impulse is the area under the force ramp.
+    vx = np.asarray(s.get_body_velocities(), dtype='float64')[1, 0]
+    assert mass * vx == pytest.approx(0.5 * 0.6 * FZ * dt)
+    mbs.set_tire_longitudinal(tire, -0.1)
+    state = mbs.get_tire_state(tire)
+    assert state["longitudinal_demand"] == pytest.approx(0.6)
+    s.solve()
+    state = mbs.get_tire_state(tire)
+    assert state["longitudinal_demand"] == -0.1
+    assert state["longitudinal_force"] == pytest.approx(-0.1 * FZ)
+
+
+@pytest.mark.parametrize("delta", [-0.01, 0.01])
+def test_longitudinal_demand_before_limiting(mbs, delta):
+    demand = mbs.DriveFunction.table([0.0, 0.002], [-1.0, -2.0])
+    tire, _ = slipping_wheel(mbs, 0.0, 5e4, mu=1.0, delta=delta,
+                             demand=demand)
+    state = mbs.get_tire_state(tire)
+    assert state["longitudinal_demand"] == pytest.approx(-1.5)
+    assert state["longitudinal_force"] == pytest.approx(
+        -FZ if delta > 0.0 else 0.0)
+
+
 def test_longitudinal_demand_keeps_the_friction_circle(mbs):
     tire, loads = slipping_wheel(mbs, math.radians(15.0), 5e4, mu=1.0,
                                  demand=-0.6)

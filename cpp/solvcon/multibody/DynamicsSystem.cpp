@@ -941,11 +941,7 @@ void DynamicsSystem::dynamic_function(SimpleArray<double> const & q_in, SimpleAr
     {
         m_bodies[i]->update(vector3_at(q_in, i, STATE_R), vector3_at(q_in, i, STATE_V), quaternion_at(q_in, i, STATE_P), quaternion_at(q_in, i, STATE_PDOT));
     }
-    for (auto & jt : m_joints)
-    {
-        jt->set_time(t);
-        jt->update();
-    }
+    update_joints(t);
     build_system();
     SimpleArray<double> const ans = robust_solve(m_matrix, m_rhs);
     for (ssize_t i = 0; i < static_cast<ssize_t>(nbody()); ++i)
