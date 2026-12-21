@@ -17,6 +17,7 @@ synthetic logs of tests/data/multibody/racechrono_synthetic (a slalom at
 """
 
 import csv
+import decimal
 import math
 import os
 import re
@@ -63,6 +64,36 @@ def test_missing_edges_keep_log_clock_and_unused_units(tmp_path):
     np.testing.assert_equal(motion['ay'], [np.nan, 2, 4, np.nan])
     np.testing.assert_allclose(motion['roll_rate'],
                                [np.nan, np.pi / 2, np.pi / 2, np.nan])
+
+
+@pytest.mark.parametrize('unit, stamps', [
+    ('unix time', ('1700000093.3', '1700000000', '1700000093.3000001')),
+    ('ms', ('1700000093300', '1700000000000', '1700000093300.0001')),
+])
+def test_elapsed_time_keeps_the_exported_precision(tmp_path, unit, stamps):
+    path = tmp_path / 'clock.csv'
+    path.write_text(
+        'timestamp,lap_number,latitude,longitude,lateral_acc\n'
+        f'{unit},,deg,deg,G\n'
+        f'{stamps[0]},2,24.1,120,0\n'
+        'nan,1,24,120,0\n'
+        f'{stamps[1]},1,24,120,0\n'
+        f'{stamps[2]},2,24.2,120,0.5\n')
+    with decimal.localcontext() as context:
+        context.prec = 6
+        log = rc.read_csv(path)
+    assert log['data'][0][2] == 1700000000.
+    for read in (rc.driver_channels, rc.vehicle_motion, rc.gps_track):
+        np.testing.assert_equal(read(log)['time'], [0., 93.3, 93.3000001])
+    assert rc.driver_channels(log)['laps'] == [(2, 93.3, 93.3000001)]
+
+
+def test_one_second_interpolation_keeps_real_gaps(tmp_path):
+    path = tmp_path / 'sparse.csv'
+    path.write_text('time (s),lateral_acc (m/s^2)\n'
+                    '0,0\n1.22,1\n1.72,\n2.22,3\n2.72,\n3.2200001,5\n')
+    motion = rc.vehicle_motion(rc.read_csv(path))
+    np.testing.assert_allclose(motion['ay'], [0., 1., 2., 3., np.nan, 5.])
 
 
 def test_reads_csv_v3():
@@ -328,6 +359,185 @@ def test_gps_track_needs_positions(tmp_path):
     _write_gps_log(path, [(24.1, 120.9)], repeat=4)
     with pytest.raises(ValueError, match="fewer than two"):
         rc.gps_track(rc.read_csv(path))
+
+
+def test_driver_channels_sparse_sources_and_laps(tmp_path):
+    path = tmp_path / 'driver.csv'
+    path.write_text(
+        'timestamp,lap_number,speed,speed,speed,lateral_acc,steering_angle,'
+        'yaw_rate,brake_pressure,accelerator_pos,gear,rpm,wheel_speed_fl\n'
+        's,,m/s,km/h,m/s,G,deg,deg/s,kPa,%,,rpm,m/s\n'
+        ',,calc,100: gps,200: canbus,canbus,canbus,canbus,canbus,'
+        'canbus,canbus,canbus,canbus\n'
+        '12,2,1,36,20,-1,-90,-180,100,50,3,4000,21\n'
+        '10,1,1,36,10,1,90,180,200,25,2,3000,11\n'
+        '11,1,1,36,,2,,,300,,2,,\n'
+        '11,1,1,36,99,9,9,9,9,9,9,9,9\n'
+        '13,2,1,36,30,3,0,0,400,75,4,5000,31\n')
+    result = rc.driver_channels(rc.read_csv(path))
+    np.testing.assert_equal(result['time'], [0, 1, 2, 3])
+    assert result['laps'] == [(1, 0.0, 1.0), (2, 2.0, 3.0)]
+    assert result['sources']['speed'] == '200: canbus'
+    values = result['data']
+    np.testing.assert_equal(values['speed'], [10, np.nan, 20, 30])
+    np.testing.assert_allclose(values['lateral_acc'],
+                               np.array([1, 2, -1, 3], dtype='float64')
+                               * rc.STANDARD_GRAVITY)
+    np.testing.assert_allclose(values['steering'],
+                               [np.pi / 2, np.nan, -np.pi / 2, 0])
+    np.testing.assert_allclose(values['z_rate'], [np.pi, np.nan, -np.pi, 0])
+    np.testing.assert_equal(values['brake_pressure'],
+                            [200000, 300000, 100000, 400000])
+    np.testing.assert_equal(values['accelerator_pos'], [25, np.nan, 50, 75])
+    np.testing.assert_equal(values['gear'], [2, 2, 3, 4])
+    np.testing.assert_equal(values['rpm'], [3000, np.nan, 4000, 5000])
+    np.testing.assert_equal(values['wheel_speed_fl'], [11, np.nan, 21, 31])
+    assert 'brake_pos' not in values
+
+
+def test_complementary_rows_share_a_timestamp_but_conflicts_do_not(tmp_path):
+    path = tmp_path / 'split.csv'
+    path.write_text('time (s),speed (m/s),brake_pos (%),lap_number,'
+                    'lateral_acc (G),latitude,longitude\n'
+                    '1,11,0,1,1,24.1,120\n'
+                    '0,10,,1,,24,\n0,,50,1,,,\n0,,,,0,,120\n'
+                    '1,99,100,2,2,25,120\n')
+    log = rc.read_csv(path)
+    result = rc.driver_channels(log)
+    np.testing.assert_equal(result['time'], [0., 1.])
+    np.testing.assert_equal(result['data']['speed'], [10., 11.])
+    np.testing.assert_equal(result['data']['brake_pos'], [50., 0.])
+    assert result['laps'] == [(1, 0., 1.)]
+    assert any("complementary" in note for note in result['notes'])
+    np.testing.assert_equal(rc.vehicle_motion(log)['ay'],
+                            [0., rc.STANDARD_GRAVITY])
+    np.testing.assert_equal(rc.gps_track(log)['time'], [0., 1.])
+    assert np.isnan(log['data'][2][1])
+
+
+def test_single_speed_reading_kept_beside_a_usable_source(tmp_path):
+    path = tmp_path / 'speeds.csv'
+    path.write_text('timestamp,speed,speed,gear\n'
+                    's,km/h,m/s,\n,CAN,GPS,CAN\n'
+                    '0,72,10,4\n1,,10,\n2,,10,\n')
+    driver = rc.driver_channels(rc.read_csv(path))
+    assert driver['sources']['speed'] == 'GPS'
+    np.testing.assert_equal(driver['data']['speed'], [10, 10, 10])
+    np.testing.assert_equal(driver['data']['gear'], [4, np.nan, np.nan])
+    can = rc.select_speed(driver, 1)
+    assert can['sources']['speed'] == 'CAN'
+    assert can['units']['speed'] == 'km/h'
+    np.testing.assert_equal(can['data']['speed'], [20, np.nan, np.nan])
+    np.testing.assert_equal(driver['data']['speed'], [10, 10, 10])
+
+
+def test_position_columns_use_the_same_working_receiver(tmp_path):
+    path = tmp_path / 'gps.csv'
+    path.write_text('timestamp,latitude,latitude,longitude,longitude\n'
+                    's,deg,deg,deg,deg\n,device,GPS,device,GPS\n'
+                    '0,,24,110,120\n1,,24.001,111,120.001\n')
+    track = rc.gps_track(rc.read_csv(path))
+    assert track['source'] == 'GPS'
+    np.testing.assert_equal(track['time'], [0., 1.])
+    assert track['x'][1] - track['x'][0] == pytest.approx(101.58, abs=.1)
+
+
+def test_bad_position_and_another_receivers_height_are_not_used(tmp_path):
+    path = tmp_path / 'receivers.csv'
+    path.write_text('timestamp,latitude,longitude,latitude,longitude,'
+                    'altitude\ns,deg,deg,deg,deg,m\n'
+                    ',GPS1,GPS1,GPS2,GPS2,GPS1\n'
+                    '0,999,120,24,120,2\n1,24,222,24.001,120.001,3\n')
+    track = rc.gps_track(rc.read_csv(path))
+    assert track['source'] == 'GPS2'
+    assert track['z'] is None
+    assert track['x'][1] - track['x'][0] == pytest.approx(101.58, abs=.1)
+
+
+def test_driver_channels_rejects_bad_optional_units_and_falls_back(tmp_path):
+    path = tmp_path / 'bad.csv'
+    path.write_text(
+        'time,speed,speed,speed,brake_pos,clutch_pos,distance_traveled,'
+        'accuracy,wheel_speed_rr,lateral_acc\n'
+        's,mph,m/s,knots,,%,m,m,km/h,G\n'
+        ',calc,100: gps,200: canbus,canbus,canbus,gps,gps,canbus,calc\n'
+        '1,5,4,9,0.5,20,10,2,36,1\n'
+        '2,6,5,10,0.6,30,20,3,72,2\n')
+    log = rc.read_csv(path)
+    result = rc.driver_channels(log)
+    assert result['sources']['speed'] == '100: gps'
+    np.testing.assert_equal(result['data']['speed'], [4, 5])
+    np.testing.assert_equal(result['data']['wheel_speed_rr'], [10, 20])
+    assert 'brake_pos' not in result['data']
+    assert any('unsupported unit' in note for note in result['notes'])
+    assert any('unknown scaling' in note for note in result['notes'])
+    assert result['laps'] == []
+    assert rc.vehicle_motion(log)['ay'].size == 2
+
+
+def test_replay_uses_a_usable_measured_source_before_calc(tmp_path):
+    path = tmp_path / 'sources.csv'
+    path.write_text('timestamp,speed,speed,speed,lateral_acc,lateral_acc\n'
+                    's,m/s,m/s,km/h,bad,m/s^2\n'
+                    ',100: calc,101: gps,200: canbus,gyro,canbus\n'
+                    '1,12,14,36,2,3\n1,12,14,36,2,3\n2,12,,54,4,5\n')
+    log = rc.read_csv(path)
+    motion = rc.vehicle_motion(log)
+    assert motion['sources']['speed'] == '200: canbus'
+    assert motion['sources']['lateral_acc'] == 'canbus'
+    np.testing.assert_equal(motion['speed'], [10., 15.])
+    np.testing.assert_equal(motion['ay'], [3., 5.])
+    assert any('using 200: canbus' in note for note in motion['notes'])
+    preferred = rc.vehicle_motion(log, prefer_source='calc')
+    np.testing.assert_equal(preferred['speed'], [12., 12.])
+
+
+def test_driver_channels_distinguish_gps_from_other_device_rates(tmp_path):
+    path = tmp_path / 'rates.csv'
+    path.write_text('timestamp,device_update_rate,device_update_rate,'
+                    'brake_pressure\ns,Hz,Hz,bar\n,calc,100: gps,CAN\n'
+                    '0,100,1,2\n0,100,1,3\n1,100,1,4\n')
+    result = rc.driver_channels(rc.read_csv(path))
+    np.testing.assert_equal(result['data']['gps_rate'], [1, 1])
+    np.testing.assert_equal(result['data']['brake_pressure'], [2e5, 4e5])
+    assert result['units']['brake_pressure'] == 'bar'
+    assert '1 duplicate' in result['notes'][0]
+
+
+def test_driver_keeps_missing_pedals_and_warns_about_the_clock(tmp_path):
+    path = tmp_path / 'pedals.csv'
+    path.write_text('time,accelerator_pos (%),brake_pos (%),gear\n'
+                    '0,inf,0,2\n,90,90,1\nnan,90,90,1\n0.1,30,-inf,3\n')
+    result = rc.driver_channels(rc.read_csv(path))
+    np.testing.assert_equal(result['data']['accelerator_pos'], [np.nan, 30])
+    np.testing.assert_equal(result['data']['brake_pos'], [0, np.nan])
+    assert any("Skipped 2" in note for note in result['notes'])
+    assert any("assuming seconds" in note for note in result['notes'])
+
+
+@pytest.mark.parametrize('header', [
+    'time (s),speed (km/h),gear\n',
+    'timestamp,speed,gear\ns,km/h,\n',
+])
+def test_bad_first_timestamp_is_not_a_units_or_sources_row(tmp_path, header):
+    path = tmp_path / 'start.csv'
+    path.write_text(header + ',18,1\n1,36,2\n2,54,3\n')
+    driver = rc.driver_channels(rc.read_csv(path))
+    np.testing.assert_equal(driver['data']['speed'], [10., 15.])
+    assert driver['sources']['speed'] == ''
+    assert 'Skipped 1' in driver['notes'][0]
+
+
+def test_unscaled_acceleration_is_disclosed_in_replay(tmp_path):
+    path = tmp_path / 'unknown.csv'
+    path.write_text('time,lateral_acc\n0,2\n1,3\n')
+    log = rc.read_csv(path)
+    assert 'lateral_acc' not in rc.driver_channels(log)['data']
+    motion = rc.vehicle_motion(log)
+    np.testing.assert_equal(motion['ay'], [2., 3.])
+    notes = ' '.join(motion['notes'])
+    assert 'assuming seconds' in notes
+    assert 'lateral_acc: no unit, assuming m/s^2' in notes
 
 
 def test_rejects_a_file_without_a_time_header():
