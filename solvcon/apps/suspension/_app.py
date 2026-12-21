@@ -60,6 +60,7 @@ class SuspensionApp(base.PilotFeature):
     """
 
     TITLE = "Vehicle suspension"
+    LOG_CHANGED = "Log changed on disk. Open the log again."
 
     def __init__(self, *args, engine=None, **kw):
         super().__init__(*args, **kw)
@@ -588,15 +589,17 @@ class SuspensionApp(base.PilotFeature):
         path, _ = QFileDialog.getOpenFileName(
             None, "Open a RaceChrono CSV export", "", "CSV (*.csv)")
         if path:
-            self.set_log(path)
+            self.set_log(path, reload=True)
 
-    def set_log(self, path):
-        """Take ``path`` as the log of the replay and read its GPS path (a
-        replay started before the path is there shows it with its
-        result).  The replay of another log stays in sight, marked."""
-        tab = self.analysis.vehicle
-        if path == tab.log_path:
+    def set_log(self, path, reload=False):
+        """Load driver data and map independently of replay success."""
+        if self.analysis is None or self.session is None:
             return
+        tab = self.analysis.vehicle
+        if path == tab.log_path and tab.driving.driver and not reload \
+                and tab.log_revision == _session.log_revision(path):
+            return
+        self.cancel_vehicle_job()
         tab.set_log(path)
         self.on_vehicle_input_changed()
         # The place on the map of the last log goes with it.
@@ -606,23 +609,41 @@ class SuspensionApp(base.PilotFeature):
         stem = self.session.vehicle_stem
 
         def done(outs):
-            tab.show_track(outs[0])
+            out = outs[0]
+            if (out['completed']
+                    and out['revision'] != _session.log_revision(path)):
+                out = {'completed': False, 'message': self.LOG_CHANGED}
+                self._show_stale()
+            tab.driving.show_log(out)
+            if not out['completed']:
+                tab.show_track(out)
+                tab.status.setText(out['message'])
+                return
+            tab.log_revision = out['revision']
+            tab.show_track(out['track'])
             tab.mark_replay(self.results.get(stem))
-            tab.status.setText(
-                f"{os.path.basename(path)}: "
-                + (f"{outs[0]['time'][-1]:.0f} s of driving" if outs[0]
-                   ['completed'] else outs[0]['message']))
+            self._show_stale()
+            driver = out['driver']
+            tab.status.setText(f"{os.path.basename(path)}: "
+                               f"{driver['time'][-1]:.0f} s of driving, "
+                               f"{len(driver['laps'])} lap spans.")
 
         self._vehicle_run(
-            f"reading the GPS path of {os.path.basename(path)}...",
-            [('log_track', (path,), {})], done)
+            f"reading {os.path.basename(path)}...",
+            [('read_log', (path,), {})], done)
 
     def on_log_replay(self, stem, path, start, length, gyro_axes,
                       gyro_signs, brake_bias, drive_split, setups=None,
                       rigid_tire=False):
-        if not path:
+        if not path or self.analysis is None:
             return
         tab = self.analysis.vehicle
+        self.results.begin_replay(stem)
+        self._show_stale()
+        revision = _session.log_revision(path)
+        if tab.driving.driver and tab.log_revision != revision:
+            tab.status.setText(self.LOG_CHANGED)
+            return
         inputs = tab.inputs()
 
         def done(outs):
@@ -655,9 +676,28 @@ class SuspensionApp(base.PilotFeature):
         self._show_stale()
 
     def _show_stale(self):
+        if self.analysis is None or self.session is None:
+            return
         stem = self.session.vehicle_stem
-        self.analysis.vehicle.show_stale(
-            self.results.describe(stem) if self.results.stale(stem) else "")
+        tab = self.analysis.vehicle
+        out = self.results.get(stem)
+        if out is not None and 'revision' in out:
+            path = os.path.abspath(tab.log_path) if tab.log_path else None
+            changed = (path == out['path']
+                       and tab.log_revision != out['revision'])
+            self.results.change(stem, 'log_revision', "log file",
+                                "as replayed", "changed" if changed
+                                else "as replayed")
+        if out is not None and 'inputs' in out:
+            try:
+                changed = (self.session.model_data(stem)
+                           != out['inputs']['model'])
+            except (OSError, KeyError, TypeError, ValueError):
+                changed = True
+            self.results.change(stem, 'model', "vehicle model", "as replayed",
+                                "changed or unreadable" if changed
+                                else "as replayed")
+        tab.show_stale(self.results.describe(stem))
 
     # The result in sight.
 
@@ -688,15 +728,21 @@ class SuspensionApp(base.PilotFeature):
         self._show_stale()
 
     def _sync_docks(self):
+        if self.analysis is None:
+            return
         main = self._mgr.mainWindow
         tree, properties, _, track = self.docks
-        page = self.analysis.vehicle.tasks.currentIndex()
+        tab = self.analysis.vehicle
+        page = tab.tasks.currentIndex()
+        tab.update_steer_note()
         replay = page == _window.REPLAY_PAGE
         main.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea
                        if replay else Qt.RightDockWidgetArea)
-        tree.setVisible(not replay)
-        properties.setVisible(not replay)
+        tree.setVisible(page == 0)
+        properties.setVisible(page == 0)
         track.setVisible(replay)
+        if page != 0 and not replay:
+            return
         sizes = ([self.MAP_WIDTH] if replay else
                  [self.TREE_WIDTH, self.SIDE_WIDTH])
         main.resizeDocks(
@@ -728,7 +774,8 @@ class SuspensionApp(base.PilotFeature):
         self.active = False
         self.set_animation([])
         self.show_vehicle_design()
-        tab.status.setText("No result of this page yet: run its analysis.")
+        if not tab.status.text():
+            tab.status.setText("Open a log and calculate motion to replay it.")
 
     # Background runs of the vehicle analyses.
 

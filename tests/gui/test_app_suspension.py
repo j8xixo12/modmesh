@@ -105,7 +105,7 @@ class SuspensionAppTC(_Fixture, unittest.TestCase):
         tabs = feature.analysis.findChildren(QTabWidget)
         self.assertEqual([feature.analysis.vehicle.tasks], tabs)
         self.assertEqual(
-            ["Setup", "Log replay"],
+            ["Setup", "Log replay", "Driving"],
             [tabs[0].tabText(it) for it in range(tabs[0].count())])
         # A vehicle is picked and stands in the 3D view at once.
         self.assertIsNotNone(feature.session.vehicle_stem)
@@ -515,6 +515,312 @@ class VehicleUITC(_Fixture, unittest.TestCase):
             for key in ('spring_rate', 'arb_rate'):
                 self.assertIn((axle, key), vehicle.setup_spins)
 
+    def _tab(self, feature):
+        if feature.analysis is None:
+            self.fail(feature.error or "the analysis window did not open")
+        return feature.analysis.vehicle
+
+    def test_laps_and_pedals_before_and_after_a_failed_replay(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.driving
+        tab.tasks.setCurrentWidget(page)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'pedals.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,brake_pos (%),speed (m/s),'
+                           'brake_pressure (kPa),longitudinal_acc (G)\n'
+                           '0,1,0,10,0,0\n0.5,1,50,10,0,-1\n1,1,20,10,5,-1\n'
+                           '2,2,0,5,0,0\n3,2,80,5,6,-1\n4,2,10,5,4,-1\n')
+            feature.set_log(path)
+            self.assertFalse(feature.frames)
+            self.assertTrue(tab.steer_note.isHidden())
+            self.assertEqual(3, tab.log_lap.count())
+            self.assertEqual(['Ref', 'Other'], page.plot.labels())
+            self.assertIn("Suspect brake pressure", page.details.toPlainText())
+            page.channel.setCurrentIndex(page.channel.findData('brake_pos'))
+            np.testing.assert_equal(page.plot.data("Other")[1], [0, 80, 10])
+            np.testing.assert_allclose(page.delta.data("")[1], [0., .5, 1.])
+            page.plot.inspected.emit(5.)
+            self.assertEqual(5., page.delta.cursor)
+            self.assertIn("Ref: 50 %", page.readout.text())
+            self.assertIn("Other - Ref: 0.5 s", page.readout.text())
+            page.reference.setCurrentIndex(2)
+            page.use_lap.click()
+            self.assertEqual(1, tab.tasks.currentIndex())
+            self.assertFalse(tab.steer_note.isHidden())
+            self.assertEqual('Lap 2', tab.log_lap.currentText())
+            self.assertEqual(2., tab.log_start.value())
+            self.assertIn('2 lap spans', tab.status.text())
+            tab.log_run.click()
+            self.assertIn('no lateral acceleration', tab.status.text())
+            tab.tasks.setCurrentWidget(page)
+            self.assertTrue(tab.steer_note.isHidden())
+            self.assertEqual(['Ref', 'Other'], page.plot.labels())
+            page.axis.setCurrentIndex(page.axis.findData('time'))
+            self.assertTrue(page.delta.isHidden())
+            page.reference.setCurrentIndex(0)
+            self.assertEqual(['Ref'], page.plot.labels())
+            self.assertFalse(page.use_lap.isEnabled())
+            feature.set_log(os.path.join(tmp, 'missing.csv'))
+            self.assertFalse(page.plot.labels())
+            self.assertFalse(tab.log_lap.count())
+
+    def test_sparse_samples_gaps_and_gg_use_only_the_recorded_data(self):
+        feature = self._open()
+        tab = self._tab(feature)
+        page = tab.driving
+        tab.tasks.setCurrentWidget(page)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gap.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),speed (m/s),lateral_acc (G),'
+                           'longitudinal_acc (G),gear\n'
+                           '0,10,1,-0.5,2\n0.5,12,-1,0,3\n'
+                           '3,15,0.3,0.4,4\n4,17,-0.5,0.1,\n')
+            feature.set_log(path)
+        self.assertEqual(1, page.axis.count())
+        self.assertEqual('time', page.axis.currentData())
+        self.assertIn('Time gap', page.details.toPlainText())
+        page.channel.setCurrentIndex(page.channel.findData('gear'))
+        self.assertTrue(page.plot.markers('Ref'))
+        np.testing.assert_equal(page.plot.data('Ref')[1],
+                                [2., 3., np.nan, 4., np.nan])
+        page.plot.inspected.emit(.4)
+        self.assertIn('Ref: 3 number', page.readout.text())
+        page.plot.inspected.emit(1.)
+        self.assertIn('Ref: --', page.readout.text())
+        page.channel.setCurrentIndex(page.channel.findData('gg'))
+        self.assertTrue(page.plot.markers('Ref'))
+        self.assertFalse(page.axis.isEnabled())
+        self.assertIsNone(page.plot.cursor)
+        x, y = page.plot.data('Ref')
+        np.testing.assert_allclose(x, [1., -1., .3, -.5])
+        np.testing.assert_allclose(y, [-.5, 0., .4, .1])
+        self.assertIn('Grip limit unknown', page.details.toPlainText())
+
+    def test_one_speed_source_for_both_laps_and_distance_axes(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.driving
+        tab.tasks.setCurrentWidget(page)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'speeds.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('timestamp,lap_number,speed,speed,lateral_acc\n'
+                           's,,m/s,km/h,G\n,,GPS,CAN,CAN\n'
+                           '0,1,10,72,0\n0.5,1,10,72,0\n1,1,10,72,0\n'
+                           '2,2,5,,0\n3,2,5,,0\n4,2,5,,0\n')
+            feature.set_log(path)
+            self.assertIn("CAN", page.speed_source.currentText())
+            self.assertEqual('time', page.axis.currentData())
+            self.assertEqual(['Ref'], page.plot.labels())
+            page.speed_source.setCurrentIndex(1)
+            self.assertIn("GPS", page.speed_source.currentText())
+            page.axis.setCurrentIndex(page.axis.findData('speed'))
+            self.assertEqual(['Ref', 'Other'], page.plot.labels())
+            np.testing.assert_allclose(page.plot.data('Ref')[1], 36.)
+            np.testing.assert_allclose(page.plot.data('Other')[1], 18.)
+            self.assertAlmostEqual(1., page.delta.data('')[1][-1])
+            self.assertIn('Speed integral: GPS', page.details.toPlainText())
+            page.speed_source.setCurrentIndex(0)
+            self.assertTrue(page.delta.isHidden())
+            self.assertEqual('time', page.axis.currentData())
+            feature.set_log(None)
+            self.assertTrue(page.speed_source.isHidden())
+
+    def test_split_lap_choices_identify_the_same_part_in_replay(self):
+        feature = self._open()
+        tab = self._tab(feature)
+        page = tab.driving
+        tab.tasks.setCurrentWidget(page)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'split.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,speed (m/s)\n'
+                           '0,7,10\n1,7,10\n2,,10\n3,7,20\n4,7,20\n')
+            feature.set_log(path)
+        self.assertNotEqual(page.reference.currentText(),
+                            page.other.currentText())
+        self.assertIn('fragment', page.details.toPlainText())
+        page.reference.setCurrentIndex(2)
+        page.use_lap.click()
+        self.assertNotEqual(tab.log_lap.itemText(1), tab.log_lap.itemText(2))
+        self.assertIn(tab.log_lap.currentText(), page.reference.currentText())
+        self.assertEqual((3., 1.), tab.log_lap.currentData())
+
+    def test_long_speed_source_and_file_name_fit_a_compact_window(self):
+        import layout_audit
+        from PySide6.QtCore import QCoreApplication
+
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.driving
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        main.show()
+        tab.tasks.setCurrentWidget(page)
+        source = 'CAN ' + 'receiver ' * 30 + 'A'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'session_at_a_local_circuit_full_v3.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('timestamp,lap_number,speed,speed\ns,,m/s,m/s\n'
+                           f',,{source},GPS\n0,7,10,9\n1,7,10,9\n'
+                           '2,,10,9\n3,7,10,9\n4,7,10,9\n')
+            feature.set_log(path)
+        main.resize(1000, 600)
+        feature.reset_workspace()
+        driving = tab.tasks.indexOf(page)
+        for index in (driving, 1, driving):
+            tab.tasks.setCurrentIndex(index)
+            QCoreApplication.processEvents()
+            self.assertEqual((1000, 600), (main.width(), main.height()))
+            self.assertEqual([], layout_audit.layout_problems(tab))
+        self.assertEqual(path, tab.log_label.toolTip())
+        self.assertNotIn(os.path.basename(path), tab.log_label.text())
+        main.resize(1600, 830)
+        tab.tasks.setCurrentIndex(1)
+        QCoreApplication.processEvents()
+        self.assertIn(os.path.basename(path), tab.log_label.text())
+        tab.tasks.setCurrentWidget(page)
+        self.assertIn(source, page.speed_source.currentText())
+        self.assertIn(source, page.speed_source.toolTip())
+        page.speed_source.setCurrentIndex(1)
+        self.assertIn('GPS', page.speed_source.toolTip())
+        self.assertNotIn(source, page.speed_source.toolTip())
+
+    def test_a_log_replaced_before_display_requires_a_fresh_read(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        if feature.session is None:
+            self.fail(feature.error)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._gps_log(tmp, laps=True)
+            old = feature.session.read_log(path)
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),speed (m/s)\n0,10\n0.5,20\n')
+            with mock.patch.object(feature.session, 'read_log',
+                                   return_value=old):
+                feature.set_log(path)
+            self.assertIsNone(tab.driving.driver)
+            self.assertIsNone(tab.track_plot.track())
+            self.assertIn('changed on disk', tab.status.text())
+            feature.set_log(path)
+            np.testing.assert_equal(tab.driving.plot.data('Ref')[1], [36, 72])
+
+    def test_gps_path_keeps_lap_fixes_between_map_points(self):
+        feature = self._open()
+        tab = self._tab(feature)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gps.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,latitude,longitude\n'
+                           '0,1,24,120\n0.0046,2,24,120.000001\n'
+                           '0.05,2,24,120.000002\n0.105,2,24,120.000003\n'
+                           '0.106,3,24,120.000004\n')
+            feature.set_log(path)
+        track = tab.track_plot.track()
+        if track is None:
+            self.fail(tab.status.text())
+        self.assertEqual(2, len(track['time']))
+        self.assertEqual('path', tab.driving.channel.currentData())
+        self.assertEqual(['Ref'], tab.driving.plot.labels())
+        x, _ = tab.driving.plot.data("Ref")
+        self.assertEqual(3, len(x))
+        self.assertLess(x[0], 0.)
+        self.assertGreater(x[-1], 0.)
+
+    def test_held_position_is_part_of_both_laps_but_not_missing_rows(self):
+        feature = self._open()
+        page = self._tab(feature).driving
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'held.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,latitude,longitude\n'
+                           '0,1,24,120\n1,1,24,120\n2,1,24,120\n'
+                           '3,2,24,120\n4,2,24,120\n5,2,24,120\n'
+                           '6,2,24,120.001\n7,3,,\n8,3,,\n'
+                           '9,4,24,120.001\n10,4,24,120.002\n')
+            feature.set_log(path)
+        self.assertEqual('path', page.channel.currentData())
+        x, _ = page.plot.data("Ref")
+        self.assertEqual(1, len(x))
+        other, _ = page.plot.data("Other")
+        self.assertEqual(2, len(other))
+        self.assertEqual(x[0], other[0])
+        self.assertAlmostEqual(101.58, other[1] - other[0], delta=.1)
+        page.other.setCurrentIndex(3)
+        self.assertEqual(['Ref'], page.plot.labels())
+        page.other.setCurrentIndex(4)
+        self.assertEqual(other[1], page.plot.data("Other")[0][0])
+
+    def test_lap_and_rounded_custom_bounds_can_cover_different_samples(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'precise.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,lateral_acc (G)\n'
+                           '0,1,0\n0.1,1,0\n0.2006,2,0.1\n0.3,2,0.2\n'
+                           '0.4,2,0.1\n0.5006,2,0\n0.6,3,0\n')
+            feature.set_log(path)
+            tab.log_lap.setCurrentText('Lap 2')
+            tab.log_run.click()
+            result = feature.results.get('road_car')
+            if result is None:
+                self.fail(tab.status.text())
+            self.assertEqual(.2006, result['start'])
+            self.assertEqual(.201, tab.log_start.value())
+            tab.log_lap.setCurrentText('Custom')
+            self.assertIn('replay start', self._stale(feature))
+            tab.log_lap.setCurrentText('Lap 2')
+            self.assertEqual('', self._stale(feature))
+            tab.log_start.setValue(.2)
+            tab.log_start.setValue(.201)
+            self.assertFalse(feature.results.can_pin('road_car'))
+            tab.log_run.click()
+            self.assertTrue(feature.results.can_pin('road_car'))
+            custom = feature.results.get('road_car')
+            if custom is None:
+                self.fail(tab.status.text())
+            self.assertEqual(.3, custom['start'])
+
+    def test_distance_choice_and_gear_in_a_clipped_replay(self):
+        feature = self._open(vehicle='road_car')
+        tab = self._tab(feature)
+        page = tab.driving
+        tab.tasks.setCurrentWidget(page)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'distance.csv')
+            with open(path, 'w') as fobj:
+                fobj.write('time (s),lap_number,speed (m/s),'
+                           'distance_traveled (m),gear,lateral_acc (G)\n'
+                           '0,1,10,0,2,0\n0.5,1,10,4,3,0.1\n1,1,10,8,3,0\n'
+                           '1.1,2,5,9,2,0\n1.6,2,5,12,2,0.1\n'
+                           '2.1,2,5,14,3,0\n')
+            feature.set_log(path)
+            self.assertIn('Ref -20.0%', page.details.toPlainText())
+            self.assertEqual(5., page.delta.data('')[0][-1])
+            page.axis.setCurrentIndex(page.axis.findData('distance_traveled'))
+            self.assertAlmostEqual(.375, page.delta.data('')[1][-1])
+            self.assertIn("Other - Ref at 5.0 m: +0.375 s",
+                          page.details.toPlainText())
+            self.assertIn("Sample span (Other - Ref): +0.000 s",
+                          page.details.toPlainText())
+            page.axis.setCurrentIndex(page.axis.findData('time'))
+            self.assertNotIn("Other - Ref at", page.details.toPlainText())
+            self.assertIn("Sample span (Other - Ref): +0.000 s",
+                          page.details.toPlainText())
+            tab.log_length.setValue(3.)
+            tab.log_run.click()
+            self.assertIn('clipped', tab.status.text())
+            panel = tab.replay_panels[0]
+            panel.set_keys(['gear_log'])
+            label, = panel.plot.labels()
+            self.assertTrue(panel.plot.markers(label))
+            panel.plot.set_cursor(.4)
+            self.assertEqual(3., panel.plot.marker(label))
+
     def test_vehicle_frames_play_in_the_3d_view(self):
         feature = self._open(vehicle='coilover_car')
         vehicle = feature.analysis.vehicle
@@ -856,6 +1162,7 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         self.assertFalse(feature.vehicle_job_running())
         self.assertEqual([], plot.labels())
         self.assertIn("cancelled", vehicle.status.text())
+        self.assertFalse(feature.results.can_pin('road_car'))
         # An input change while it runs keeps the run: its result comes,
         # marked as the result of the input before.
         vehicle.log_run.click()

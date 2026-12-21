@@ -118,10 +118,12 @@ def layout_problems(window, more=(), least=None):
                     problems.append(
                         f"{name}: its text needs {need} pixels of "
                         f"height, it has {widget.height()}")
-            elif widget.width() < widget.sizeHint().width() - SLACK:
-                problems.append(
-                    f"{name}: its text needs {widget.sizeHint().width()} "
-                    f"pixels, it has {widget.width()}")
+            else:
+                # An eliding label asks for the width of its full text.
+                need = QLabel.sizeHint(widget).width()
+                if widget.width() < need - SLACK:
+                    problems.append(f"{name}: its text needs {need} pixels, "
+                                    f"it has {widget.width()}")
         for kind, (width, height) in (least or {}).items():
             if isinstance(widget, kind) and (
                     widget.width() < width or widget.height() < height):

@@ -23,10 +23,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QTabWidget, QToolButton, QVBoxLayout,
                                QWidget)
 
+from ...pilot import panel as pilot_panel
 from ...pilot import visual
 
 from . import _channelplot
 from . import _channels
+from . import _comparison
 from . import _panel
 from . import _plots
 from . import _session
@@ -117,9 +119,6 @@ def framed(widget):
     return frame
 
 
-#: The name of the log file takes this width (pixels) at most; a longer
-#: name is shortened in the middle.
-LOG_NAME_WIDTH = 140
 #: The index of the task page that shows the replay result; the setup page
 #: before it shows none.
 REPLAY_PAGE = 1
@@ -502,6 +501,9 @@ class VehicleTab(QWidget):
             # The fields of the setup page may be more than the dock is
             # high; the pages with plots fit the dock.
             self.tasks.addTab(scrollable(page) if 0 == it else page, title)
+        self.driving = _comparison.DrivingPage(handlers['log_open'],
+                                               self._use_lap)
+        self.tasks.addTab(self.driving, "Driving")
         self.tasks.currentChanged.connect(handlers['task_changed'])
         setup, replay = task_layouts
         replay.setSpacing(4)
@@ -543,11 +545,16 @@ class VehicleTab(QWidget):
         row = QHBoxLayout()
         #: The log file of the replay (None: none chosen).
         self.log_path = None
-        self.log_label = QLabel("Log replay: no log")
+        self.log_revision = None
+        self.log_label = pilot_panel.ElidedLabel(
+            mode=Qt.TextElideMode.ElideMiddle)
+        self.log_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.log_label.set_full_text("Log replay: no log")
         self.log_open = _button("Open log...",
                                 lambda: handlers['log_open']())
         self.log_lap = QComboBox()
         self.log_lap.hide()
+        self.log_lap.currentTextChanged.connect(self.log_lap.setToolTip)
         self.log_lap.currentIndexChanged.connect(self._select_lap)
         self.log_start = _spin(0.0, 1e5, 0.0, " s", decimals=3, step=1.0)
         self.log_length = _spin(0.001, 3600.0, 60.0, " s", decimals=3,
@@ -575,9 +582,7 @@ class VehicleTab(QWidget):
         self.invert_pitch = QCheckBox("invert pitch")
         self.log_run = _button(
             "Calculate motion", lambda: handlers['log_replay'](
-                self.vehicle.currentData(), self.log_path,
-                *(self.log_lap.currentData() or
-                  (self.log_start.value(), self.log_length.value())),
+                self.vehicle.currentData(), self.log_path, *self._window(),
                 *self.gyro_mount(), self.bias.value() / 100.0,
                 self.drive.currentData(), self.setups(),
                 self.rigid_tire.isChecked()))
@@ -727,19 +732,23 @@ class VehicleTab(QWidget):
     def set_log(self, path):
         """The log file of the replay."""
         self.log_path = path
-        # The name of the file can be long: the label shows as much of
-        # it as its width holds, and the tooltip all of it.
+        self.log_revision = _session.log_revision(path)
         name = os.path.basename(path) if path else "no log"
-        self.log_label.setText("Log: " + self.log_label.fontMetrics(
-            ).elidedText(name, Qt.ElideMiddle, LOG_NAME_WIDTH))
+        self.log_label.set_full_text("Log: " + name)
         self.log_label.setToolTip(path or "")
         self.log_run.setEnabled(bool(path))
         self.log_lap.clear()
         self.log_lap.hide()
+        self.driving.show_log(None)
         # The path of another log goes.
         self.track_plot.set_track(None)
         self._track_path = None
         self._replay_on_map = False
+
+    def _window(self):
+        """Keep the unrounded lap bounds for both replay and stale checks."""
+        return self.log_lap.currentData() or (self.log_start.value(),
+                                              self.log_length.value())
 
     def _select_lap(self):
         bounds = self.log_lap.currentData()
@@ -747,7 +756,12 @@ class VehicleTab(QWidget):
             for spin, value in zip((self.log_start, self.log_length), bounds):
                 with QSignalBlocker(spin):
                     spin.setValue(value)
+        if self.log_lap.currentIndex() >= 0:
             self._handlers['vehicle_input_changed']()
+
+    def _use_lap(self, index):
+        self.log_lap.setCurrentIndex(index)
+        self.tasks.setCurrentIndex(REPLAY_PAGE)
 
     def show_track(self, out):
         """The GPS path of the chosen log
@@ -757,9 +771,8 @@ class VehicleTab(QWidget):
         self.log_lap.setVisible(bool(laps))
         if laps:
             self.log_lap.addItem("Custom")
-            # The inclusive replay bounds need the unrounded sample times.
-            for number, start, end in laps:
-                self.log_lap.addItem(f"Lap {number}", (start, end - start))
+            for label, start, length in _comparison.lap_choices(laps):
+                self.log_lap.addItem(label, (start, length))
         if out.get('completed'):
             self.track_plot.set_track(out)
             self._track_path = out['path']
@@ -771,7 +784,9 @@ class VehicleTab(QWidget):
         shows the path of the chosen log: a replay of another log marks
         nothing on it."""
         chosen = os.path.abspath(self.log_path) if self.log_path else None
-        self._replay_on_map = out is not None and out['path'] == chosen
+        self._replay_on_map = (out is not None and out['path'] == chosen
+                               and out.get('revision', self.log_revision)
+                               == self.log_revision)
         if not self._replay_on_map:
             self.track_plot.set_replay(None)
             return
@@ -785,10 +800,15 @@ class VehicleTab(QWidget):
     def show_steer_ratio(self, ratio):
         """The steering ratio of the vehicle file (None: it has none, and
         a replay will not steer)."""
-        self.steer_ratio.blockSignals(True)
-        self.steer_ratio.setValue(0.0 if ratio is None else float(ratio))
-        self.steer_ratio.blockSignals(False)
-        self.steer_note.setVisible(ratio is None)
+        with QSignalBlocker(self.steer_ratio):
+            self.steer_ratio.setValue(0.0 if ratio is None else float(ratio))
+        self.update_steer_note()
+
+    def update_steer_note(self):
+        """Show the missing steering ratio on the setup and replay pages."""
+        self.steer_note.setVisible(
+            self.tasks.currentIndex() in (0, REPLAY_PAGE)
+            and self.steer_ratio.value() == 0.0)
 
     #: The dock has room for this many plots of a replay.
     REPLAY_PLOTS_MAX = 4
@@ -862,7 +882,7 @@ class VehicleTab(QWidget):
             events.append(f"Partial replay through {out['time'][-1]:.2f} s: "
                           f"{out['stop_reason']}")
         if out.get('lift_time') is not None:
-            events.append(f"First wheel lift at {out['lift_time']:.2f} s")
+            events.append(f"Model wheel lift at {out['lift_time']:.2f} s")
         parts = []
         for key, label in (('roll_rate', "roll"), ('pitch_rate', "pitch")):
             c = out['comparison'].get(key)
@@ -877,8 +897,13 @@ class VehicleTab(QWidget):
         summary = " | ".join(events) or (
             f"Log replay of {len(out['log_time'])} samples "
             f"({out['time'][-1]:.1f} s from {out['start']:.1f} s)")
+        if out.get('clipped'):
+            summary += " | Replay window clipped to available input"
+        sources = out.get('inputs', {}).get('sources', {})
+        speed_source = sources.get('speed', 'assumed') or 'source unknown'
         self.status.setText(
-            f"{summary}.  Model speed {out['speed'] * 3.6:.0f} km/h, "
+            f"{summary}.  Model speed {out['speed'] * 3.6:.0f} km/h "
+            f"({speed_source}), "
             f"roll {roll.min():+.2f} to {roll.max():+.2f} deg.  "
             + ("Rigid tires.  " if out.get('rigid_tire') else "")
             + (f"Steered by the log (steering ratio {out['steer_ratio']:g}: "
@@ -1027,12 +1052,13 @@ class VehicleTab(QWidget):
         inputs and ``setup/<axle>/<field>``."""
         def on(box):
             return "on" if box.isChecked() else "off"
+        start, length = self._window()
         out = {
             'bias': ("brake bias", self.bias.text()),
             'drive': ("drive", self.drive.currentText()),
             'log': ("log", self.log_path or "none"),
-            'log_start': ("replay start", self.log_start.text()),
-            'log_length': ("replay length", self.log_length.text()),
+            'log_start': ("replay start", f"{start} s"),
+            'log_length': ("replay length", f"{length} s"),
             'gyro': ("device orientation", self.gyro.currentText()),
             'invert_roll': ("invert roll", on(self.invert_roll)),
             'invert_pitch': ("invert pitch", on(self.invert_pitch)),
