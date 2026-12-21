@@ -541,6 +541,32 @@ class CornerView(object):
         self.place_overlays()
         self._watch.start()
 
+    def embed(self, layout):
+        """Attach a single pane without the MDI toolbar and shortcuts."""
+        pane = Pane(*detach_widget(self._mgr, layout, 1))
+        self.widget = pane.widget
+        self._add_pane(pane)
+        pane.handle.destroyed.connect(self._on_closed)
+        self._watch.start()
+        return pane
+
+    def clear_scene(self):
+        self._quality_timer.stop()
+        self._restore_quality()
+        self._last_pose = self._shell = self._bbox = self._grid = None
+        self._grid_ends = []
+        self._geometries = []
+        self._meshes.clear()
+        self.points.clear()
+        self.hovered = self.selected_point = None
+        for pane in self.panes:
+            pane.widget.clearObjects()
+            pane.rods.clear()
+            pane.shell = None
+            pane.guides.directions = ()
+            pane.guides.slips = ()
+            pane.guides.hide()
+
     def _add_pane(self, pane):
         widget = pane.widget
         widget.setSampleCount(1 if self._motion_quality else 4)
