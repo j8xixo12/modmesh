@@ -16,11 +16,12 @@ __all__, __getattr__, __dir__ = pilot.lazy_exports(__name__, {
     '_app': ['SuspensionApp'],
     '_engine': ['Engine', 'EngineUnavailable', 'load'],
     '_plots': ['KCPlot'],
+    '_results': ['ResultStore'],
     '_scene': ['CornerGeometry', 'vehicle_geometries', 'vehicle_view_pose',
                'vehicle_body_segments'],
     '_view': ['CornerView'],
     '_session': ['SuspensionSession'],
-}, ungated=('_engine', '_scene', '_session'))
+}, ungated=('_engine', '_results', '_scene', '_session'))
 
 if pilot.enable:
     from . import _app

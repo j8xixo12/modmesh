@@ -362,6 +362,30 @@ class LogReplayTC(unittest.TestCase):
     DATA = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir,
                         'data', 'multibody', 'racechrono_synthetic')
 
+    def test_output_record_count_and_quantized_coverage(self):
+        sess = suspension.SuspensionSession(ENGINE)
+        store = suspension.ResultStore()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'short.csv')
+            for end in (.02, .0299999999):
+                with self.subTest(end=end):
+                    with open(path, 'w') as fobj:
+                        fobj.write("time (s),lateral_acc (m/s^2)\n"
+                                   f"0,0\n0.01,0\n{end},0\n")
+                    out = sess.run_log_replay('road_car', path, 0., end)
+                    self.assertTrue(out['completed'], out['message'])
+                    np.testing.assert_allclose(out['time'], [0., .01, .02])
+                    store.put('road_car', out)
+                    self.assertTrue(store.can_pin('road_car'))
+                    self.assertEqual(3, out['expected_records'])
+                    if end == .02:
+                        for key, value in list(out.items()):
+                            if isinstance(value, np.ndarray) \
+                                    and value.ndim and len(value) == 3:
+                                out[key] = value[[0, 2]]
+                        store.put('road_car', out)
+                        self.assertFalse(store.can_pin('road_car'))
+
     def test_oversized_csv_field_is_a_read_error(self):
         sess = suspension.SuspensionSession(ENGINE)
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,6 +414,29 @@ class LogReplayTC(unittest.TestCase):
         self.assertIn("no lateral acceleration", failed['message'])
         np.testing.assert_equal(result['driver']['data']['speed'],
                                 [10., 5., 10., 15.])
+
+    def test_retain_model_and_inputs_across_setup_changes(self):
+        sess = suspension.SuspensionSession(ENGINE)
+        store = suspension.ResultStore()
+        path = os.path.join(self.DATA, 'session_v3.csv')
+        stem = 'coilover_car'
+        setups = sess.vehicle_setup(stem)
+        original = setups['front']['tire_rate']
+        for slot, rate in [('A', original), ('B', original + 20.)]:
+            setups['front']['tire_rate'] = rate
+            out = sess.run_log_replay(stem, path, 0., .5, setups=setups)
+            self.assertTrue(out['completed'], out['message'])
+            store.put(stem, out)
+            store.pin(stem, slot)
+        a, b = store.pair(stem)
+        self.assertEqual(sess.model_data(stem), a['inputs']['model'])
+        self.assertEqual(original, a['inputs']['setups']['front']['tire_rate'])
+        self.assertEqual((0., .5), b['inputs']['window'])
+        self.assertEqual(original, sess.vehicle_setup(stem)['front'][
+            'tire_rate'])
+        curves = store.responses(stem)
+        self.assertIn('load_fl', curves)
+        self.assertGreater(abs(curves['roll'][2].values).max(), 0.)
 
     def test_unknown_setup_axle_does_not_replay_the_baseline(self):
         sess = suspension.SuspensionSession(ENGINE)
@@ -470,6 +517,7 @@ class LogReplayTC(unittest.TestCase):
 
     def test_window_ending_or_starting_in_a_time_gap_is_clipped(self):
         sess = _session.SuspensionSession(ENGINE)
+        store = suspension.ResultStore()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'gap.csv')
             with open(path, 'w') as fobj:
@@ -482,6 +530,8 @@ class LogReplayTC(unittest.TestCase):
                     out = sess.run_log_replay('road_car', path, start, length)
                     self.assertTrue(out['completed'], out['message'])
                     self.assertEqual(clipped, out['clipped'])
+                    store.put('road_car', out)
+                    self.assertEqual(not clipped, store.can_pin('road_car'))
 
     def test_clipped_window_and_sparse_pedals_are_diagnostic_only(self):
         sess = _session.SuspensionSession(ENGINE)
@@ -500,6 +550,9 @@ class LogReplayTC(unittest.TestCase):
         np.testing.assert_equal(out['logged']['gear'], [3, 3, np.nan, 2])
         np.testing.assert_equal(out['logged']['brake_pressure'],
                                 [0, 0, np.nan, 200000])
+        store = suspension.ResultStore()
+        store.put('road_car', out)
+        self.assertFalse(store.can_pin('road_car'))
 
     def test_delayed_can_and_partial_run(self):
         sess = _session.SuspensionSession(ENGINE)
