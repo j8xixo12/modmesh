@@ -652,6 +652,24 @@ def vehicle_view_pose(vpose):
     return out
 
 
+def front_directions(geometries, pose):
+    return tire_directions(geometries[:2], pose)
+
+
+def tire_directions(geometries, pose):
+    """Tire headings in the road plane, including toe (+y left)."""
+    for geometry in geometries:
+        pos, quat = pose['upright' + geometry.suffix]
+        spin = rotation(quat) @ geometry.model.spin_axis
+        # Either end of the axle can be the positive spin axis.
+        forward = np.array([spin[1], -spin[0], 0.0], dtype='float64')
+        if forward[0] < 0:
+            forward = -forward
+        forward /= np.linalg.norm(forward)
+        radius = geometry.model.wheel_radius * MM
+        yield np.asarray(pos, dtype='float64') * MM, radius * forward
+
+
 def vehicle_body_segments(geometries, pose, height=(0.15, 0.75)):
     """Segment ends (mm) of a schematic body moving with the chassis.
 

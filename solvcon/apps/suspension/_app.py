@@ -218,6 +218,7 @@ class SuspensionApp(base.PilotFeature):
                     'reset_setup': self.on_reset_setup,
                     'steer_ratio': self.on_steer_ratio,
                     'vehicle_body': self.view.set_body_visible,
+                    'tire_guides': self.view.set_guides_visible,
                     'task_changed': self.on_task_changed,
                     'frame': self.on_frame, 'animate': self.on_animate,
                     'rate': self.on_rate, 'seek': self.on_seek,
@@ -948,19 +949,23 @@ class SuspensionApp(base.PilotFeature):
     def _show_frame(self, force=False):
         """Show the frame of the time of the timeline: the 3D pose, the
         slider, the label, and the cursors of the replay."""
-        if not self.frames:
+        if not self.frames or self.analysis is None or self.session is None:
             return
         index = self.timeline.index
+        stamp = float(self.timeline.times[index])
+        run = self.results.get(self.session.vehicle_stem) if self.active \
+            else None
         label, geometries, pose, overlays = self.frames[index]
         if force or index != self._drawn:
-            self._show(geometries, pose, overlays)
+            replay = dict(run, frame_time=stamp) if run is not None else None
+            self._show(geometries, pose, overlays, replay)
             self._drawn = index
         tab = self.analysis.vehicle
         tab.replay.set_index(index)
         tab.replay.label.setText(f"{label} ({index + 1} of "
                                  f"{len(self.frames)})")
         if self.active:
-            tab.show_replay_time(float(self.timeline.times[index]))
+            tab.show_replay_time(stamp)
         else:
             tab.show_replay_time(None, False)
 
@@ -1100,7 +1105,7 @@ class SuspensionApp(base.PilotFeature):
         else:
             self.show_vehicle_design()
 
-    def _show(self, geometries, pose, overlays=None):
+    def _show(self, geometries, pose, overlays=None, replay=None):
         """Pose the 3D view; the meshes are built again for other corner
         geometries (the objects, not their names: two vehicles share the
         names), and the camera frames the first ones."""
@@ -1111,7 +1116,7 @@ class SuspensionApp(base.PilotFeature):
             self.view.build(geometries, aim=not self._shown)
             self._shown = shown
         self.view.show_pose(geometries, pose, selected=self.selected,
-                            overlays=overlays)
+                            overlays=overlays, replay=replay)
 
 
 def build_app(controller):

@@ -20,6 +20,7 @@ views, a four-view layout, a choice of mouse mapping, a coordinate readout
 of the hardpoint under the cursor, and a distance and angle measure.
 """
 
+import math
 import time
 
 import numpy as np
@@ -28,8 +29,8 @@ from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont,
                            QKeySequence, QPainter, QPen, QPolygonF)
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QInputDialog,
-                               QLabel, QMenu, QToolBar, QToolButton,
-                               QWidget)
+                               QLabel, QMenu, QRhiWidget, QToolBar,
+                               QToolButton, QToolTip, QWidget)
 
 from ... import core
 from ...pilot import base
@@ -106,7 +107,7 @@ def _fmt(vector, sign=False):
 
 def _domain_handle(container):
     """The Qt handle of the RDomainWidget inside a pilot 3D container."""
-    for child in container.findChildren(QWidget):
+    for child in container.findChildren(QRhiWidget):
         if 'solvcon::RDomainWidget' == child.metaObject().className():
             return child
     return None
@@ -125,6 +126,11 @@ def detach_widget(mgr, layout, *place):
     widget = mgr.add3DWidget()
     subwin = mdi.activeSubWindow()
     handle = _domain_handle(subwin.widget())
+    if handle is None:
+        subwin.close()
+        if active is not None:
+            mdi.setActiveSubWindow(active)
+        raise RuntimeError("Cannot locate the pilot 3D viewport")
     subwin.widget().layout().removeWidget(handle)
     layout.addWidget(handle, *place)
     subwin.close()
@@ -154,11 +160,14 @@ class Pane(object):
         None for the main pane.
     """
 
-    def __init__(self, widget, handle, fixed=None):
+    def __init__(self, widget, handle: QRhiWidget, fixed=None):
         self.widget = widget
         self.handle = handle
         self.fixed = fixed
         self.label = None
+        self.shell = None
+        self.rods = {}
+        self.guides: 'TireGuides'
 
     def state(self):
         return nav.make_state(self.widget.cameraPosition,
@@ -173,6 +182,72 @@ class Pane(object):
     def aspect(self):
         height = self.handle.height()
         return self.handle.width() / height if height > 0 else 1.0
+
+
+class TireGuides(QWidget):
+    """Project through the shell without changing the scene bounds."""
+
+    TRAIL = 3.0  # wheel radii behind the hub
+
+    def __init__(self, pane):
+        super().__init__(pane.handle)
+        self.widget = pane.widget
+        self.directions: tuple[tuple[np.ndarray, np.ndarray], ...] = ()
+        self.slips: tuple[float | None, ...] = ()
+        self.forward = np.array([1., 0., 0.], dtype='float64')
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def _project(self, center, vector):
+        a = self.widget.projectPoint(*(center - self.TRAIL * vector))
+        b = self.widget.projectPoint(*(center + 1.6 * vector))
+        if a and b and max(abs(a[2]), abs(b[2])) <= 1:
+            return QPointF(*a[:2]), QPointF(*b[:2])
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for center, step in self.directions:
+            straight = np.linalg.norm(step) * self.forward
+            for vector, reference in ((straight, True), (step, False)):
+                if reference and self.slips:
+                    continue
+                segment = self._project(center, vector)
+                if segment is None:
+                    continue
+                start, tip = segment
+                if reference:
+                    painter.setPen(QPen(QColor('#182034'), 3))
+                    painter.drawLine(start, tip)
+                    painter.setPen(QPen(QColor('white'), 2,
+                                        Qt.PenStyle.DashLine))
+                    painter.drawLine(start, tip)
+                    continue
+                line = tip - start
+                length = math.hypot(line.x(), line.y())
+                if length < 1:
+                    continue
+                unit = line / length
+                side = QPointF(-unit.y(), unit.x())
+                base = tip - unit * min(12., length / 3)
+                amber = 4 if self.slips else 3
+                for color, width in (('#182034', 6), ('#ffbf00', amber)):
+                    painter.setPen(QPen(QColor(color), width))
+                    painter.drawLine(start, tip)
+                    painter.drawLine(tip, base + side * 6)
+                    painter.drawLine(tip, base - side * 6)
+        for (center, step), angle in zip(self.directions, self.slips):
+            if angle is None:
+                continue
+            left = np.array([-step[1], step[0], 0.], dtype='float64')
+            travel = math.cos(angle) * step + math.sin(angle) * left
+            segment = self._project(center, travel)
+            if segment is not None:
+                painter.setPen(QPen(QColor('#fb85bd'), 2))
+                painter.drawLine(*segment)
+                painter.setBrush(QColor('#fb85bd'))
+                painter.drawEllipse(segment[1], 2., 2.)
+        painter.end()
 
 
 class CubeOverlay(QWidget):
@@ -237,6 +312,41 @@ class CubeOverlay(QWidget):
             self._view.view_from(direction)
 
 
+def _demand_readout(run):
+    demand = run.get('tire_demand')
+    t = run.get('frame_time')
+    if not demand or t is None or not run.get('completed', True):
+        return "", ""
+    times = run['time']
+    if not len(times) or not times[0] <= t <= times[-1]:
+        return "", ""
+    i = np.searchsorted(times, t)
+    if i and t - times[i - 1] < times[i] - t:
+        i -= 1
+    lines = ["Imposed demand     Fx     Fy     Fz (N)"]
+    tip = [
+        "Log replay imposes acceleration. Forces in N, rig axes:",
+        "Fx + forward, Fy + left, Fz upward load.",
+        f"Front share: brake {demand['brake_bias']:.0%}, "
+        f"drive {demand['drive_split']:.0%}. Fx split equally left/right.",
+        "Fy follows load entering the step. Tire axes assumed aligned",
+        "with the rig even under steer. Assumed ellipse at current Fz:",
+        "Demand = hypot(Fx / (mu_x Fz), Fy / (mu_y Fz)), shown as %.",
+        "Above 100% is no proof of grip or slip. No force clipping.",
+        "N/A: no load or unknown limit. Tire mu_x / mu_y at this load:"]
+    for j, wheel in enumerate(('FL', 'FR', 'RL', 'RR')):
+        load = run['loads'][i, j]
+        fx, fy = demand['fx'][i, j], demand['fy'][i, j]
+        ratio = demand['ratio'][i, j]
+        percent = f"{ratio:.0%}" if math.isfinite(ratio) else "N/A"
+        lines.append(f"{wheel}  {percent:>7}    {fx:+6.0f} {fy:+6.0f}"
+                     f" {load:6.0f}")
+        mu = (f"{demand['mu_x'][i, j]:.2f} / {demand['mu_y'][i, j]:.2f}"
+              if math.isfinite(ratio) else "N/A")
+        tip.append(f"{wheel}: {mu}")
+    return "\n".join(lines), "\n".join(tip)
+
+
 class _PaneFilter(QObject):
     """Mouse events of a pane: hover readout, click pick, and the overlay
     positions on resize.  It never consumes an event, so the widget keeps
@@ -252,6 +362,15 @@ class _PaneFilter(QObject):
 
     def eventFilter(self, obj, event):
         kind = event.type()
+        if QEvent.Type.ToolTip == kind and self._view.demand_tip:
+            hud = self._view.hud
+            if hud.parentWidget() is obj and hud.geometry().contains(
+                    event.pos()):
+                tip = self._view.demand_tip
+                if self._view.demand_text not in hud.text():
+                    tip = self._view.hud_text() + "\n\n" + tip
+                QToolTip.showText(event.globalPos(), tip, obj, hud.geometry())
+                return True
         if QEvent.MouseMove == kind and Qt.NoButton == event.buttons():
             pos = event.position()
             self._view.hover(self._pane, (pos.x(), pos.y()))
@@ -269,6 +388,7 @@ class _PaneFilter(QObject):
             if moved <= self.CLICK_PIXELS:
                 self._view.click(self._pane, (pos.x(), pos.y()))
         elif QEvent.Resize == kind:
+            self._pane.guides.setGeometry(obj.rect())
             self._view.place_overlays()
         return False
 
@@ -348,6 +468,9 @@ class CornerView(object):
         self._geometries = []
         self._shell = None
         self.body_visible = True
+        self.guides_visible = True
+        self.steering_text = ""
+        self.demand_text = self.demand_tip = ""
         self._last_pose = None
         self._last_states = {}
         self._palette_key = None
@@ -428,12 +551,12 @@ class CornerView(object):
         widget.navigationMapping = self.mouse_mapping
         pane.handle.setMouseTracking(True)
         pane.handle.setFocusPolicy(Qt.StrongFocus)
+        pane.guides = TireGuides(pane)
+        pane.guides.setGeometry(pane.handle.rect())
         filt = _PaneFilter(self, pane)
         pane.handle.installEventFilter(filt)
         self._filters.append(filt)
         self.panes.append(pane)
-        pane.rods = {}
-        pane.shell = None
         self._palette_key = None
 
     def close(self):
@@ -918,9 +1041,18 @@ class CornerView(object):
         if self.hud is not None:
             # Bottom right: the cube holds the top right corner and the axis
             # triad the bottom left one.
+            self.hud.setText(self.hud_text())
             self.hud.adjustSize()
             self.hud.move(max(0, handle.width() - self.hud.width() - 6),
                           max(0, handle.height() - self.hud.height() - 6))
+            if (self.demand_text and self.cube is not None
+                    and self.hud.geometry().intersects(self.cube.geometry())):
+                # Leave the middle clear for the wheels and their guides.
+                # Allow for the 80 px axis triad and margins at bottom left.
+                if self.hud.height() + 96 > handle.height():
+                    self.hud.setText(self.hud_text(compact=True))
+                    self.hud.adjustSize()
+                self.hud.move(6, 6)
             self.hud.raise_()
         if self.help is not None and self.help.isVisible():
             self.help.adjustSize()
@@ -933,18 +1065,26 @@ class CornerView(object):
         name = nav.aligned_view(pane.state())
         return f"{name} view" if name is not None else "free view"
 
-    def hud_text(self):
+    def hud_text(self, compact=False):
         """The readout of the main pane: the view, the projection, the grid,
         the axes, and the hovered and picked hardpoints."""
         if not self.panes:
             return ""
         pane = self.panes[0]
-        projection = ('orthographic' if 'parallel' == pane.widget.projection
-                      else 'perspective')
-        line = f"{self._view_name(pane)}, {projection}"
-        if self.grid_shown and self._grid is not None:
-            line += f", grid {self._grid:g} mm"
-        lines = [line, "axes: x forward, y left, z up (mm)"]
+        lines = []
+        if not compact:
+            projection = ('orthographic'
+                          if 'parallel' == pane.widget.projection
+                          else 'perspective')
+            line = f"{self._view_name(pane)}, {projection}"
+            if self.grid_shown and self._grid is not None:
+                line += f", grid {self._grid:g} mm"
+            lines.extend([line, "axes: x forward, y left, z up (mm)"])
+        if self.steering_text:
+            lines.append(self.steering_text)
+        if self.demand_text:
+            lines.append("Imposed demand (hover for details)" if compact
+                         else self.demand_text)
         for title, name in (("hover", self.hovered),
                             ("pick", self.selected_point)):
             if name in self.points and not (title == 'pick'
@@ -963,7 +1103,6 @@ class CornerView(object):
     def _update_hud(self):
         if self.hud is None:
             return
-        self.hud.setText(self.hud_text())
         self.place_overlays()
 
     def _line_color(self, color):
@@ -1011,6 +1150,7 @@ class CornerView(object):
             projection = self.projection_for(pane)
             if pane.widget.projection != projection:
                 pane.widget.projection = projection
+            pane.guides.update()
             changed = True
         if changed:
             if self.cube is not None:
@@ -1116,6 +1256,11 @@ class CornerView(object):
         self._shell = surface
         for pane in self.panes:
             self._build_shell(pane)
+
+    def set_guides_visible(self, visible):
+        self.guides_visible = visible
+        for pane in self.panes:
+            pane.guides.setVisible(visible and bool(pane.guides.directions))
 
     def set_body_visible(self, visible):
         self.body_visible = bool(visible)
@@ -1255,7 +1400,7 @@ class CornerView(object):
             pane.widget.setSampleCount(4)
 
     def show_pose(self, geometries, pose, selected=None, forces=None,
-                  overlays=None):
+                  overlays=None, replay=None, directions=()):
         """Move the bodies of every corner to ``pose`` and redraw the
         segments in every pane.
 
@@ -1264,6 +1409,8 @@ class CornerView(object):
             or None.
         :param overlays: ``{name: segment ends (mm)}`` of the geometry
             overlays of :data:`OVERLAYS` to draw; the others are cleared.
+        :param replay: Log replay result for the steering readout, or None.
+        :param directions: Tire guides in world axes for free driving.
         """
         if self.widget is None or pose is None:
             return
@@ -1272,7 +1419,20 @@ class CornerView(object):
             for pane in self.panes:
                 pane.widget.setSampleCount(1)
         self._quality_timer.start(250)
-        self._last_pose = (geometries, pose, selected, forces, overlays)
+        self._last_pose = (geometries, pose, selected, forces, overlays,
+                           replay, directions)
+        self.steering_text = ""
+        self.demand_text = self.demand_tip = ""
+        if replay is not None:
+            self.demand_text, self.demand_tip = _demand_readout(replay)
+            directions = tuple(_scene.front_directions(geometries, pose))
+            left, right = (math.degrees(math.atan2(v[1], v[0]))
+                           for _, v in directions)
+            self.steering_text = (
+                f"FL {left:+.2f}  FR {right:+.2f} deg (+ left, incl. toe)")
+            if replay.get('unsteered'):
+                self.steering_text += (
+                    f"\nNot steered: {replay['unsteered']}")
         segments = {}
         points = {}
         for geometry in geometries:
@@ -1298,6 +1458,9 @@ class CornerView(object):
                 arrows.extend(_scene.arrow_segments(point, force * scale))
         overlays = overlays or {}
         for pane in self.panes:
+            pane.guides.directions = directions
+            pane.guides.setVisible(self.guides_visible and bool(directions))
+            pane.guides.update()
             widget = pane.widget
             before = pane.state()
             for geometry in geometries:

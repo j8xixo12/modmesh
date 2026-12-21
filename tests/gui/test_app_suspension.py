@@ -2169,6 +2169,8 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         vehicle.log_run.click()
         self.assertIn("Not steered", vehicle.status.text())
         self.assertIn("steer_ratio", vehicle.status.text())
+        assert feature.view.hud is not None
+        self.assertIn("no steer_ratio", feature.view.hud.text())
         # What is left is the toe change of the roll.
         self.assertLess(self._front_wheel_swing(feature), 1.0)
         # The ratio is a value of the vehicle file: it is kept as an edit
@@ -2224,6 +2226,97 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         vehicle.log_run.click()
         self.assertIn("Not steered: the log has no steering angle",
                       vehicle.status.text())
+        assert feature.view.hud is not None
+        self.assertIn("no steering angle", feature.view.hud.text())
+
+    def test_rendered_tire_guides_follow_both_front_wheels(self):
+        self._check_tire_guides(1000, 600)
+
+    def test_rendered_tire_guides_full_window(self):
+        self._check_tire_guides(1920, 1000)
+
+    def _check_tire_guides(self, width, height):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QHelpEvent, QImage
+        from PySide6.QtWidgets import QApplication, QToolTip
+
+        main = self.mgr.mainWindow
+        self.addCleanup(main.setWindowState, main.windowState())
+        self.addCleanup(main.setGeometry, main.normalGeometry()
+                        if main.isMaximized() or main.isFullScreen()
+                        else main.geometry())
+        if not main.isVisible():
+            self.addCleanup(main.hide)
+        main.showNormal()
+        main.resize(width, height)
+        feature = self._open()
+        tab = self._tab(feature)
+        with tempfile.TemporaryDirectory() as folder:
+            feature.import_ac_vehicle(os.path.join(DATA, 'ac_synthetic'),
+                                      os.path.join(folder, 'synthetic.json'))
+            feature.set_log(self._steer_log(folder))
+            tab.log_length.setValue(2.0)
+            tab.log_run.click()
+        view = feature.view
+        assert view.widget is not None and view.hud is not None
+        pane = view.panes[0]
+        QApplication.processEvents()
+        view.transition_ms = 0
+        view.set_view('top')
+        view.fit_all()
+        before = pane.state()
+
+        def pixels():
+            QApplication.processEvents()
+            image = pane.handle.grab().toImage().convertToFormat(
+                QImage.Format.Format_RGBA8888)
+            rgb = np.frombuffer(image.bits(), dtype='uint8').reshape(
+                image.height(), image.width(), 4)
+            return np.all(rgb[:, :, :3] == [255, 191, 0], axis=2)
+
+        self.assertTrue(tab.body_visible.isChecked())
+        for time, sign in ((0.5, 1), (1.5, -1)):
+            feature.on_seek(time)
+            rows, cols = np.where(pixels())
+            assert view.cube is not None
+            box = view.hud.geometry()
+            self.assertTrue(pane.handle.rect().contains(box))
+            self.assertFalse(box.intersects(view.cube.geometry()))
+            self.assertIn("Imposed demand", view.demand_text)
+            if width == 1000:
+                self.assertLess(pane.handle.height(), 200)
+                pos = box.center()
+                QApplication.sendEvent(pane.handle, QHelpEvent(
+                    QEvent.Type.ToolTip, pos, pane.handle.mapToGlobal(pos)))
+                tip = QToolTip.text()
+                QToolTip.hideText()
+                self.assertIn(view.demand_text, tip)
+            else:
+                self.assertIn(view.demand_text, view.hud.text())
+            scale = pane.handle.devicePixelRatioF()
+            rows, cols = rows / scale, cols / scale
+            for geometry in feature.frames[0][1][:2]:
+                model = view.model_of('wheel' + geometry.suffix)
+                assert model is not None
+                spin = model[:3, :3] @ geometry.model.spin_axis
+                angle = math.degrees(math.atan(-spin[0] / spin[1]))
+                self.assertGreater(sign * angle, 1.5)
+                self.assertIn(f"{angle:+.2f}", view.hud.text())
+                x, y, _ = view.widget.projectPoint(*model[:3, 3])
+                tail = (abs(cols - x) < 25) & (rows > y)
+                self.assertFalse(box.contains(round(x), round(y)))
+                self.assertGreater(tail.sum(), 30)
+                slope = np.polyfit(rows[tail], cols[tail], 1)[0]
+                self.assertAlmostEqual(angle, math.degrees(math.atan(slope)),
+                                       delta=0.7)
+        tab.guides.click()
+        self.assertLess(pixels().sum(), 10)
+        np.testing.assert_allclose(before.position, pane.state().position)
+        np.testing.assert_allclose(before.target, pane.state().target)
+        tab.guides.click()
+        tab.tasks.setCurrentIndex(0)
+        self.assertTrue(pane.guides.isHidden())
+        self.assertNotIn("incl. toe", view.hud.text())
 
     def _gps_log(self, folder, climb=None, laps=False):
         """A log of 6 s on a circle of 300 m at 20 m/s: positions,

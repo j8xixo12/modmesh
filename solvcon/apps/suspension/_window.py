@@ -517,7 +517,16 @@ class VehicleTab(QWidget):
         self.body_visible = QCheckBox("Show car body")
         self.body_visible.setChecked(True)
         self.body_visible.toggled.connect(handlers['vehicle_body'])
-        self.replay.layout().addWidget(self.body_visible)
+        self.guides = QCheckBox("Tire guides")
+        self.guides.setToolTip(
+            "Front tire directions including toe. Dashed lines point "
+            "straight ahead. Use Top view to compare angles.")
+        self.guides.setChecked(True)
+        self.guides.toggled.connect(handlers['tire_guides'])
+        bar = self.replay.layout()
+        assert bar is not None
+        bar.addWidget(self.body_visible)
+        bar.addWidget(self.guides)
         layout.addWidget(self.replay)
         box = QGroupBox("Vehicle setup (front / rear axle)")
         self.setup_grid = QGridLayout(box)
