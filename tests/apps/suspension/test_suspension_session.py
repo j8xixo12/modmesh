@@ -785,6 +785,19 @@ class SteeredReplayTC(unittest.TestCase):
         # at every frame: no lag and no overshoot of the rack.
         np.testing.assert_allclose(want, got, atol=0.01)
 
+    def test_requested_angle_follows_the_rack_between_log_samples(self):
+        with open(self.log, 'w') as fobj:
+            fobj.write("time (s),speed (m/s),lateral_acc (m/s^2),"
+                       "longitudinal_acc (m/s^2),steering_angle (deg)\n"
+                       "0,20,0,0,0\n.1,20,0,0,15\n.2,20,0,0,0\n")
+        out = self.sess.run_log_replay(self.stem, self.log, 0., .2)
+        self.assertTrue(out['completed'], out['message'])
+        angle = np.degrees(out['wheel_angle'])
+        self.assertAlmostEqual(angle[10], 1.)
+        self.assertGreater(angle[5], .5)
+        np.testing.assert_allclose(angle, out['rack'] / out['rack'][10],
+                                   atol=1e-12)
+
     def test_yaw_fixture_assumption_is_reported(self):
         out = self.sess.run_log_replay(self.stem, self.log, 0.0, 0.5)
         self.assertTrue(out['completed'], out['message'])

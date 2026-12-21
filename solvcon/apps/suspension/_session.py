@@ -963,7 +963,7 @@ class SuspensionSession(object):
             driver['speed'] = speed
             # The front wheels steer as logged when the log has the
             # steering wheel angle and the vehicle its steering ratio.
-            rack, wheel, steering = None, None, "the log has no steering angle"
+            rack, gain, steering = None, None, "the log has no steering angle"
             if 'steering_wheel' in motion:
                 steering = "the vehicle file has no steer_ratio"
                 if steer:
@@ -1006,8 +1006,8 @@ class SuspensionSession(object):
                     "simulated wheel reaches zero normal load, but prescribed "
                     "longitudinal force split and lateral damping remain "
                     "applied. Real wheel lift cannot be inferred.")
-            angle = (np.zeros_like(run['time']) if wheel is None else
-                     np.interp(run['time'], tw, wheel))
+            angle = (np.zeros_like(run['time'], dtype='float64')
+                     if gain is None else run['rack'] * gain)
             # Subtracting the window start can lose one log-clock ULP.
             last = run['time'][-1]
             end = last + np.spacing(start + last)

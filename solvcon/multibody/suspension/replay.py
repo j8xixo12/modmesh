@@ -82,9 +82,11 @@ def _smooth(time, values, window):
     n = max(1, round(window / step))
     if n < 2:
         return np.asarray(values, dtype='float64')
-    kernel = np.ones(n) / n
     pad = n // 2
-    padded = np.pad(values, (pad, n - 1 - pad), mode='edge')
+    kernel = np.full(2 * pad + 1, 1.0 / n, dtype='float64')
+    if n % 2 == 0:
+        kernel[[0, -1]] *= 0.5
+    padded = np.pad(values, pad, mode='edge')
     return np.convolve(padded, kernel, mode='valid')
 
 
@@ -180,8 +182,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
                2.0 * math.sqrt(inertia_z * stiffness[1]))
     steer = None
     if rack is not None:
-        # The rack holds its last value past the end (a step may look
-        # ahead).  A spline, not a table of straight segments: the
+        # Repeat the last knot value for steps that look past the end.
+        # The natural spline can still curve between equal values. The
         # acceleration of a table is zero, so the rack of the acceleration
         # level constraint lags its samples and overshoots them (8 percent
         # of a 1 Hz sine sampled at 100 Hz).
@@ -327,8 +329,8 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
             rec["time"].append(elapsed)
             rec["ax"].append(a_x)
             rec["ay"].append(a_y)
-            rec["rack"].append(0.0 if rack is None else float(
-                np.interp(t, time, rack)))
+            rec["rack"].append(0.0 if steer is None else
+                               steer[0].eval(elapsed)[0])
             rec["roll"].append(car._roll_angle(quat[1]))
             rec["pitch"].append(float(math.atan2(r_ch[0, 2], r_ch[2, 2])))
             rec["heave"].append(float(pos[1][2] - pos0[1][2]))
@@ -375,30 +377,69 @@ def acceleration_replay(mbs, vm, time, ax, ay, gravity=9.81, dt=2e-3,
 def compare(sim_time, sim, log_time, measured, max_lag=0.5):
     """Compare a simulated rate with a measured one on the log times.
 
+    Only finite measured samples within the simulation time span enter the
+    zero-lag statistics. At least two pairs are required. Lag candidates
+    use their actual overlap, with at least half of these samples and two
+    pairs, and ties favor zero lag.
+
     :return: dict with ``correlation`` (at zero lag), ``gain`` (the least
         squares factor of the simulation onto the measurement),
         ``rms_measured``, ``rms_error`` (no fitting), and ``lag`` (s, the
         delay of the simulation with the best correlation within
         ``max_lag``: + when the simulation leads the measurement)
     """
+    sim_time = np.asarray(sim_time, dtype='float64')
+    sim = np.asarray(sim, dtype='float64')
+    if (sim_time.ndim != 1 or len(sim_time) < 2
+            or not np.isfinite(sim_time).all()
+            or np.any(np.diff(sim_time) <= 0)):
+        raise ValueError("compare: simulation time must be finite "
+                         "and increase")
+    if sim.shape != sim_time.shape or not np.isfinite(sim).all():
+        raise ValueError("compare: simulation values must match and be finite")
     log_time = np.asarray(log_time, dtype='float64')
     measured = np.asarray(measured, dtype='float64')
-    inside = (log_time >= sim_time[0]) & (log_time <= sim_time[-1])
+    if log_time.ndim != 1 or measured.shape != log_time.shape:
+        raise ValueError("compare: measured values must match log time")
+    if not math.isfinite(max_lag) or max_lag < 0:
+        raise ValueError("compare: max_lag must be finite and nonnegative")
+    inside = (np.isfinite(log_time) & np.isfinite(measured)
+              & (log_time >= sim_time[0]) & (log_time <= sim_time[-1]))
     t, m = log_time[inside], measured[inside]
+    if len(t) < 2:
+        raise ValueError("compare: at least two overlapping finite pairs "
+                         "required")
     y = np.interp(t, sim_time, sim)
-    mc, yc = m - m.mean(), y - y.mean()
+
+    def centered(values):
+        # Rounding the mean of a constant can leave a nonzero residual.
+        if values.size and np.ptp(values) == 0.0:
+            return np.zeros_like(values, dtype='float64')
+        return values - values.mean()
+
+    mc, yc = centered(m), centered(y)
     den = math.sqrt(float(mc @ mc) * float(yc @ yc))
     corr = float(mc @ yc) / den if den > 0.0 else 0.0
     gain = float(yc @ mc) / float(yc @ yc) if float(yc @ yc) > 0 else 0.0
-    step = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
-    best, lag = -2.0, 0.0
-    if step > 0.0 and float(mc @ mc) > 0.0:
+    differences = np.diff(np.unique(t))
+    step = float(np.median(differences)) if differences.size else 0.0
+    best, lag = corr, 0.0
+    minimum = max(2, math.ceil(len(t) / 2))
+    if step > 0.0 and den > 0.0:
         for k in range(-int(max_lag / step), int(max_lag / step) + 1):
-            shifted = np.interp(t, sim_time + k * step, sim)
-            sc = shifted - shifted.mean()
-            d = math.sqrt(float(mc @ mc) * float(sc @ sc))
-            c = float(mc @ sc) / d if d > 0.0 else 0.0
-            if c > best:
+            if k == 0:
+                continue
+            shifted_time = t - k * step
+            valid = ((shifted_time >= sim_time[0])
+                     & (shifted_time <= sim_time[-1]))
+            if np.count_nonzero(valid) < minimum:
+                continue
+            shifted = np.interp(shifted_time[valid], sim_time, sim)
+            mcc = centered(m[valid])
+            sc = centered(shifted)
+            d = math.sqrt(float(mcc @ mcc) * float(sc @ sc))
+            c = float(mcc @ sc) / d if d > 0.0 else 0.0
+            if c > best + 1e-12:
                 best, lag = c, k * step
     return {"correlation": corr, "gain": gain,
             "rms_measured": float(np.sqrt(np.mean(m * m))),

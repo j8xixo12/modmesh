@@ -121,6 +121,18 @@ def test_acceleration_replay_steers_with_the_rack(road_car):
                                    rack=np.zeros(3))
 
 
+def test_recorded_rack_follows_prescribed_spline(road_car):
+    time = np.array([12., 12.1, 12.2], dtype='float64')
+    rack = [0., .003, 0.]
+    zero = np.zeros(3, dtype='float64')
+    run = replay.acceleration_replay(multibody, road_car, time, zero, zero,
+                                     rack=rack, record_dt=.05)
+    drive = getattr(multibody, "DriveFunction").spline(
+        [0., .1, .2, 1.2], rack + [0.])
+    expected = [drive.eval(t)[0] for t in run["time"]]
+    np.testing.assert_allclose(run["rack"], expected, atol=1e-14)
+
+
 def test_rigid_tires_take_the_tire_out_of_the_roll(road_car):
     # The same turn on rigid tires: the tire deflection leaves the roll
     # (the roll model without the tire rate), the wheel travel to the body
@@ -190,6 +202,61 @@ def test_compare_recovers_gain_and_delay():
                                       rel=1e-3)
     flat = replay.compare(t, sim, t, np.zeros_like(t))
     assert (flat["correlation"], flat["lag"]) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("value", [0., 0.1])
+def test_compare_flat_signal_has_no_lag_or_correlation(value):
+    t = np.arange(6, dtype='float64') * 0.1
+    flat = np.full_like(t, value, dtype='float64')
+    for sim, measured in ((flat, t), (t, flat), (flat, flat)):
+        result = replay.compare(t, sim, t, measured)
+        assert (result["correlation"], result["lag"]) == (0., 0.)
+
+
+def test_compare_missing_samples_and_boundaries():
+    t = np.arange(3, dtype='float64')
+    result = replay.compare(t, t, t, [0., np.nan, 2.])
+    assert result["correlation"] == pytest.approx(1.)
+    assert result["gain"] == pytest.approx(1.)
+    assert result["rms_error"] == 0.
+    assert result["lag"] == 0.
+    result = replay.compare(t, t, [-1., 0., 1., 2., 3.],
+                            [100., np.nan, 1., 2., 100.], max_lag=2.)
+    assert result["correlation"] == pytest.approx(1.)
+    assert result["lag"] == 0.
+
+
+def test_compare_shift_with_missing_boundary():
+    t = np.arange(6, dtype='float64')
+    sim = np.array([0., 1., 4., 2., 8., 3.], dtype='float64')
+    measured = [np.nan, 0., 1., 4., 2., 8.]
+    assert replay.compare(t, sim, t, measured, max_lag=2.)["lag"] == 1.
+
+
+@pytest.mark.parametrize("measured", [[np.nan, np.nan, np.nan],
+                                      [np.nan, 1., np.nan]])
+def test_compare_rejects_insufficient_overlap(measured):
+    t = np.arange(3, dtype='float64')
+    with pytest.raises(ValueError, match="two overlapping finite pairs"):
+        replay.compare(t, t, t, measured)
+
+
+@pytest.mark.parametrize("time, values", [
+    ([0., np.nan], [0., 1.]), ([0., 0.], [0., 1.]),
+    ([0., 1.], [0.]), ([0., 1.], [0., np.inf]),
+])
+def test_compare_rejects_invalid_simulation(time, values):
+    with pytest.raises(ValueError, match="simulation"):
+        replay.compare(time, values, [0., 1.], [0., 1.])
+
+
+def test_even_smoothing_window_is_centered():
+    t = np.arange(9, dtype='float64')
+    ramp = replay._smooth(t, t, 3.9)
+    np.testing.assert_allclose(ramp[2:-2], t[2:-2])
+    impulse = replay._smooth(t, t == 4, 3.9)
+    np.testing.assert_allclose(impulse, [0, 0, .125, .25, .25, .25, .125,
+                                         0, 0])
 
 
 def test_lift_precedes_loss_of_support(road_car):
