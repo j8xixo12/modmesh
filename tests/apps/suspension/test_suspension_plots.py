@@ -6,23 +6,28 @@
 reads the curves where the 3D pose is, and a plot of a replay moves the
 time and selects the part that plays."""
 
+import typing
 import unittest
 from unittest.mock import Mock
 
 import numpy as np
 
-from solvcon import testing
+from solvcon import pilot, testing
 
-try:
-    from solvcon import pilot
-    if pilot.enable:
-        from PySide6.QtCore import QPoint, QPointF, Qt
-        from PySide6.QtGui import QWheelEvent
-        from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication
-        from solvcon.apps.suspension import _channelplot, _channels, _plots
-except ImportError:
-    pilot = None
+if typing.TYPE_CHECKING or pilot.enable:
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    from solvcon.apps.suspension import _channelplot, _channels, _plots
+
+
+def _zoom(plot, pos):
+    QApplication.sendEvent(plot, QWheelEvent(
+        pos, QPointF(plot.mapToGlobal(pos.toPoint())), QPoint(),
+        QPoint(0, 360), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
 
 
 @testing.requires_pilot
@@ -227,10 +232,7 @@ class ReplayPlotTC(unittest.TestCase):
         # The wheel under the curves, on the time axis: the time only.
         rect = rate._lineplot_rect()
         pos = QPointF(rect.center().x(), rect.bottom() + 10)
-        QApplication.sendEvent(rate, QWheelEvent(
-            pos, QPointF(rate.mapToGlobal(pos.toPoint())), QPoint(),
-            QPoint(0, 360), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase,
-            False))
+        _zoom(rate, pos)
         self.assertLess(span(rate)[1] - span(rate)[0], whole[1] - whole[0])
         self.assertEqual(span(rate), span(angle))
         self.assertEqual(ordinate, ordinates(angle))
@@ -296,6 +298,59 @@ class ScreenPointsTC(unittest.TestCase):
                 self.assertLess(lines[0].args[0].last().x(), gap)
                 self.assertGreater(lines[1].args[0].first().x(), gap)
 
+    def test_isolated_samples_in_a_long_trace_are_drawn_as_dots(self):
+        xs = np.linspace(0.0, 10.0, 20001, dtype='float64')
+        ys = np.full(xs.shape, np.nan, dtype='float64')
+        ys[::5] = np.sin(xs[::5])
+        plot = self._plot(xs, ys)
+        rect = plot._lineplot_rect()
+        mapper = plot._mapper(rect)
+        painter = Mock()
+        plot._draw_series(painter, rect, mapper)
+        dots = [call.args[0] for call in painter.drawEllipse.call_args_list]
+        self.assertEqual(len(xs[::5]), len(dots))
+        self.assertFalse(painter.drawPolyline.called)
+        for dot, x, y in zip(dots, xs[::5], ys[::5]):
+            expected = mapper(x, y)
+            self.assertAlmostEqual(expected.x(), dot.x())
+            self.assertAlmostEqual(expected.y(), dot.y())
+
+    def test_dense_line_keeps_an_isolated_sample_and_its_gaps(self):
+        xs = np.linspace(0.0, 10.0, 40001, dtype='float64')
+        ys = np.sin(xs)
+        middle = len(xs) // 2
+        ys[middle - 1] = ys[middle + 1] = np.nan
+        plot = self._plot(xs, ys)
+        rect = plot._lineplot_rect()
+        mapper = plot._mapper(rect)
+        painter = Mock()
+        plot._draw_series(painter, rect, mapper)
+        point = mapper(xs[middle], ys[middle])
+        dots = [call.args[0] for call in painter.drawEllipse.call_args_list]
+        self.assertEqual(1, len(dots))
+        self.assertAlmostEqual(point.x(), dots[0].x())
+        self.assertAlmostEqual(point.y(), dots[0].y())
+        lines = [call.args[0] for call in painter.drawPolyline.call_args_list]
+        self.assertTrue(any(line.last().x() < point.x() for line in lines))
+        self.assertTrue(any(line.first().x() > point.x() for line in lines))
+        for line in lines:
+            self.assertTrue(line.last().x() < point.x()
+                            or line.first().x() > point.x())
+
+    def test_nearest_sparse_sample_near_cursor_but_not_in_gap(self):
+        xs = np.arange(101, dtype='float64')
+        ys = np.full(xs.shape, np.nan, dtype='float64')
+        ys[::5] = xs[::5] * 2.0
+        plot = self._plot(xs, ys)
+        rect = plot._lineplot_rect()
+        limits = plot.limits()
+        quarter_pixel = (limits.xmax - limits.xmin) / rect.width() * 0.25
+        for offset in (-quarter_pixel, quarter_pixel):
+            plot.set_cursor(xs[50] + offset)
+            self.assertEqual(ys[50], plot.nearest_sample("roll"))
+        plot.set_cursor(xs[52])
+        self.assertIsNone(plot.nearest_sample("roll"))
+
     def test_a_long_series_keeps_the_extent_of_each_column(self):
         # 100 samples for each pixel column, with one spike.
         xs = np.linspace(0.0, 10.0, 40000)
@@ -312,6 +367,18 @@ class ScreenPointsTC(unittest.TestCase):
         self.assertAlmostEqual(spike.y(), down[at], places=6)
         self.assertAlmostEqual(spike.x(), across[at], delta=1.0)
         self.assertTrue(np.all(np.diff(across) >= 0.0))
+
+    def test_dense_markers_keep_the_time_of_a_single_gear_change(self):
+        time = np.arange(10000, dtype='float64') * .001
+        gear = np.full_like(time, 3., dtype='float64')
+        gear[1234] = 4.
+        plot = self._plot(time, gear)
+        plot.set_markers(["roll"])
+        rect = plot._lineplot_rect()
+        across, down, _ = plot._screen_points("roll", rect)
+        point = plot._mapper(rect)(time[1234], 4.)
+        self.assertAlmostEqual(point.x(), across[down.argmin()])
+        self.assertAlmostEqual(point.y(), down.min())
 
     def test_a_zoom_draws_the_part_in_sight(self):
         xs = np.linspace(0.0, 10.0, 1001)
@@ -380,6 +447,19 @@ class GripCirclePlotTC(unittest.TestCase):
             self.assertGreater(min(limits.xmax, limits.ymax), 1.5)
             self.assertAlmostEqual(0.0, limits.xmin + limits.xmax)
             self.assertAlmostEqual(0.0, limits.ymin + limits.ymax)
+
+    def test_zoom_from_the_axis_keeps_the_rings_round(self):
+        plot = self._plot()
+        rect = plot._lineplot_rect()
+        pos = QPointF(rect.center().x(), rect.bottom() + 10)
+        anchor = plot._to_data(pos)
+        width = plot.limits().xmax - plot.limits().xmin
+        _zoom(plot, pos)
+        limits = plot.limits()
+        self.assertLess(limits.xmax - limits.xmin, width)
+        self.assertAlmostEqual((limits.xmax - limits.xmin) / rect.width(),
+                               (limits.ymax - limits.ymin) / rect.height())
+        np.testing.assert_allclose(anchor, plot._to_data(pos))
 
     def test_the_dot_is_at_the_time_shown(self):
         plot = self._plot()

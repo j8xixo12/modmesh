@@ -48,6 +48,8 @@ class KCPlot(visual.LinePlotWidget):
     :ivar cursor: The cursor abscissa, or None for no cursor.
     """
 
+    equal_axes = False
+
     def __init__(self, title, xlabel, ylabel, parent=None):
         super().__init__(title=title, xlabel=xlabel, ylabel=ylabel,
                          parent=parent)
@@ -68,6 +70,41 @@ class KCPlot(visual.LinePlotWidget):
         color = series.color
         return display_color((color.r, color.g, color.b, color.a),
                              self.palette())
+
+    def _equal_limits(self, limits):
+        rect = self._lineplot_rect()
+        width, height = rect.width(), rect.height()
+        scale = max((limits.xmax - limits.xmin) / width,
+                    (limits.ymax - limits.ymin) / height)
+        x = (limits.xmin + limits.xmax) * 0.5
+        y = (limits.ymin + limits.ymax) * 0.5
+        dx, dy = width * scale * 0.5, height * scale * 0.5
+        return pilot.PlotLimits2d(x - dx, x + dx, y - dy, y + dy)
+
+    def _calc_limits(self):
+        limits = super()._calc_limits()
+        if self.equal_axes and limits is not None:
+            return self._equal_limits(limits)
+        return limits
+
+    def _view_model(self):
+        model = super()._view_model()
+        # A gesture starts from the padded limits on screen. Keep the
+        # unpadded view between resizes so the padding cannot accumulate.
+        if self.equal_axes and self.limits() is not None:
+            model.set_view_limits(self.limits())
+        return model
+
+    def _axes_at(self, pos):
+        axes = super()._axes_at(pos)
+        if self.equal_axes and axes is not None:
+            return (True, True)
+        return axes
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.equal_axes:
+            self.refresh()
 
     def set_curves(self, curves):
         """Replace the curves with ``[(label, x, y, color, dashed)]``.
@@ -130,13 +167,42 @@ class KCPlot(visual.LinePlotWidget):
         xs, ys = self._arrays[label]
         return xs.tolist(), ys.tolist()
 
+    def nearest_sample(self, label):
+        """Pick a sample on an ordered axis without filling in data gaps."""
+        x, y = self._arrays[label]
+        if self.cursor is None or not len(x):
+            return None
+        index = x.searchsorted(self.cursor)
+        if 0 < index < len(x) and np.isfinite(y[index - 1:index + 1]).all():
+            if self.cursor - x[index - 1] < x[index] - self.cursor:
+                index -= 1
+            return float(y[index])
+
+        # An isolated reading rarely falls on the exact mouse coordinate.
+        limits = self.limits()
+        if limits is None:
+            return None
+        width = self._lineplot_rect().width()
+        half = 0.5 * (limits.xmax - limits.xmin) / width
+        lo = x.searchsorted(self.cursor - half)
+        hi = x.searchsorted(self.cursor + half, side='right')
+        valid = np.flatnonzero(np.isfinite(y[lo:hi])) + lo
+        if not len(valid):
+            return None
+        nearest = valid[np.argmin(np.abs(x[valid] - self.cursor))]
+        return float(y[nearest])
+
     def marker(self, label):
-        """The ordinate of the series ``label`` at the cursor, linearly
-        interpolated, or None outside it."""
+        """Read the series at the cursor, or None outside it.
+
+        Interpolate lines and pick the nearest sample for dots over time.
+        """
         if self.cursor is None:
             return None
         xs, ys = self._arrays[label]
         if len(xs) > 1 and np.all(np.diff(xs) > 0.0):
+            if self.markers(label):
+                return self.nearest_sample(label)
             # A series over time: one lookup, not a walk over the samples.
             if not xs[0] <= self.cursor <= xs[-1]:
                 return None
@@ -155,9 +221,8 @@ class KCPlot(visual.LinePlotWidget):
 
         The samples are mapped as arrays: a zoom or a pan draws every
         curve of every plot of a replay again, and a call for each sample
-        made the wheel slow.  A series over time with more than four
-        samples for a pixel column keeps the first, the lowest, the
-        highest, and the last sample of each column.
+        made the wheel slow.  A dense line keeps the extent of each pixel
+        column. Markers keep their measured coordinates.
         """
         xs, ys = self._arrays[label]
         limits = self.limits()
@@ -177,8 +242,14 @@ class KCPlot(visual.LinePlotWidget):
             limits.xmax - limits.xmin) * rect.width()
         down = rect.bottom() - (ys - limits.ymin) / (
             limits.ymax - limits.ymin) * rect.height()
-        columns = max(1, math.ceil(rect.width() * self.devicePixelRatioF()))
+        ratio = self.devicePixelRatioF()
+        columns = max(1, math.ceil(rect.width() * ratio))
         if ordered and len(xs) > 4 * columns:
+            if self.markers(label):
+                column = np.floor(across * ratio)
+                change = (np.diff(column) != 0) | (np.diff(down) != 0)
+                keep = np.r_[True, change]
+                return across[keep], down[keep], []
             column = np.floor((across - across[0]) / max(
                 across[-1] - across[0], 1e-9) * (columns - 1)).astype(
                     'int64')
@@ -187,6 +258,8 @@ class KCPlot(visual.LinePlotWidget):
             if len(breaks):
                 # A gap can split a column into two four-point groups.
                 starts = np.union1d(starts, breaks)
+                if 4 * len(starts) >= len(xs):
+                    return across, down, breaks
                 breaks = 4 * np.searchsorted(starts, breaks)
             ends = np.concatenate([starts[1:], [len(xs)]]) - 1
             middle = 0.5 * (across[starts] + across[ends])
@@ -194,6 +267,14 @@ class KCPlot(visual.LinePlotWidget):
             down = np.column_stack([
                 down[starts], np.minimum.reduceat(down, starts),
                 np.maximum.reduceat(down, starts), down[ends]]).ravel()
+            if len(breaks):
+                # Qt skips a polyline of coincident vertices. A lone
+                # reading between gaps must remain a single dot.
+                change = (np.diff(across) != 0) | (np.diff(down) != 0)
+                keep = np.r_[True, change]
+                keep[breaks] = True
+                breaks = np.flatnonzero(keep).searchsorted(breaks)
+                across, down = across[keep], down[keep]
         return across, down, breaks
 
     def _draw_series(self, painter, rect, to_screen):
@@ -202,7 +283,7 @@ class KCPlot(visual.LinePlotWidget):
         for it in range(self.model.size):
             series = self.model.series(it)
             across, down, breaks = self._screen_points(series.label, rect)
-            if len(across) < 2:
+            if not len(across):
                 continue
             points = [QPointF(x, y)
                       for x, y in zip(across.tolist(), down.tolist())]
@@ -222,6 +303,8 @@ class KCPlot(visual.LinePlotWidget):
             for end in (*breaks, len(points)):
                 if end - start >= 2:
                     painter.drawPolyline(QPolygonF(points[start:end]))
+                elif end > start:
+                    painter.drawEllipse(points[start], 1.5, 1.5)
                 start = end
         painter.restore()
 
@@ -462,6 +545,7 @@ class GripCirclePlot(KCPlot):
     :ivar time: The time (s) of the dot, or None.
     """
 
+    equal_axes = True
     TRACE = "driven"
     REFERENCES = (0.5, 1.0, 1.5)
     #: The window is this much wider than the largest acceleration.
@@ -551,18 +635,9 @@ class GripCirclePlot(KCPlot):
     def _calc_limits(self):
         if self._times is None or not self.model.auto_view:
             return super()._calc_limits()
-        # The same length of a g on both axes, about the origin.
-        rect = self._lineplot_rect()
-        radius = max(self.largest, self.REFERENCES[-1])
-        per_pixel = (2.0 * self.MARGIN * radius
-                     / min(rect.width(), rect.height()))
-        across = 0.5 * rect.width() * per_pixel
-        along = 0.5 * rect.height() * per_pixel
-        return pilot.PlotLimits2d(-across, across, -along, along)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.refresh()
+        radius = self.MARGIN * max(self.largest, self.REFERENCES[-1])
+        return self._equal_limits(
+            pilot.PlotLimits2d(-radius, radius, -radius, radius))
 
     def paintEvent(self, event):
         super().paintEvent(event)
