@@ -63,6 +63,8 @@ public:
     Quaternion const & p_dot() const { return m_p_dot; }
     /// Translational mass (1 for the ground).
     double mass() const { return m_mass; }
+    /// Return the body-frame inertia tensor about the center of mass [kg m^2].
+    Matrix3 const & inertia() const { return m_inertia; }
     /// Rotational mass block 4 G^T J' G of the 7-by-7 mass matrix (Haug Eq. 11.1.7).
     Matrix4 const & rotational_mass() const { return m_rotational_mass; }
 

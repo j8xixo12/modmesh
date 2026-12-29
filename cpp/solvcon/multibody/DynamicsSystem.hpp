@@ -131,6 +131,11 @@ public:
 
     /// Build the augmented system [M Cq^T; Cq 0]; stabilize = false omits the Baumgarte terms.
     void build_system(bool stabilize = true);
+    /**
+     * Assemble from the current trial body states without accepting history.
+     * @param t Trial time [s] for the joint and force evaluations.
+     */
+    void build_stage(double t);
 
     /// Time integrator: "rk4" (default), "rk45".
     void set_integrator(std::string const & name);
@@ -225,21 +230,27 @@ private:
     ConstraintEval assemble_constraints() const;
     void check_redundancy();
     void compute_accelerations();
+    void store_dynamic_solution(SimpleArray<double> const & solution);
+    void store_accelerations(SimpleArray<double> const & qdd);
     double independent_rcond(SimpleArray<double> const & cq) const;
     void owner_of_row(uint32_t row, int32_t & joint, int32_t & local_row) const;
     void update_bodies_from_state();
     void update_joints(double t);
+    void accept_force_elements();
+    void save_force_evaluations() noexcept;
     int32_t solve_position(double t, int32_t max_iter, double tol);
+    double step_end_time() const;
     void solve_kinematic();
     void solve_dynamic();
     SimpleArray<double> equilibrium_residual(SimpleArray<double> const & x);
 
     void reset_integrator_state();
-    void step_rk4();
-    void step_rk45();
+    void step_rk4(double t_end);
+    void step_rk45(double t_end);
+    void finish_dynamic_step(SimpleArray<double> & q, double t, SimpleArray<double> * next_derivative = nullptr);
     void after_step();
-    /// Derivative of the state array q_in at time t (the stabilized equations of motion).
-    void dynamic_function(SimpleArray<double> const & q_in, SimpleArray<double> & qd_out, double t);
+    /// Fill the state derivative and return the augmented solution at time t.
+    SimpleArray<double> dynamic_function(SimpleArray<double> const & q_in, SimpleArray<double> & qd_out, double t);
 
     double m_dt;
     double m_sim_time = 0.0;

@@ -203,6 +203,22 @@ void DynamicsSystem::update_joints(double t)
     }
 }
 
+void DynamicsSystem::accept_force_elements()
+{
+    for (auto const & element : m_force_elements)
+    {
+        element->accept();
+    }
+}
+
+void DynamicsSystem::save_force_evaluations() noexcept
+{
+    for (auto const & element : m_force_elements)
+    {
+        element->save_evaluation();
+    }
+}
+
 ConstraintEval DynamicsSystem::evaluate_constraints(double t)
 {
     update_joints(t);
@@ -399,13 +415,13 @@ void DynamicsSystem::compute_accelerations()
     ssize_t const ndof = static_cast<ssize_t>(nbody()) * 7;
     update_bodies_from_state();
     update_joints(m_sim_time);
-    SimpleArray<double> qdd;
     if (m_dof <= 0)
     {
         ConstraintEval ev = assemble_constraints();
-        qdd = robust_solve(ev.cq, ev.gamma);
+        SimpleArray<double> const qdd = robust_solve(ev.cq, ev.gamma);
         build_system();
         m_lambda = robust_solve(transposed(m_cq), difference(slice(m_rhs, 0, ndof), matvec(m_mass, qdd)));
+        store_accelerations(qdd);
     }
     else
     {
@@ -423,9 +439,19 @@ void DynamicsSystem::compute_accelerations()
             throw std::runtime_error("[MBS] acceleration solve at t=" + std::to_string(m_sim_time) + " has no consistent solution (residual " + std::to_string(norm_inf(residual) / scale) +
                                      " of the load); the system is singular or the simulation diverged");
         }
-        qdd = slice(ans, 0, ndof);
-        m_lambda = slice(ans, ndof, static_cast<ssize_t>(ans.size()) - ndof);
+        store_dynamic_solution(ans);
     }
+}
+
+void DynamicsSystem::store_dynamic_solution(SimpleArray<double> const & solution)
+{
+    ssize_t const ndof = static_cast<ssize_t>(nbody()) * 7;
+    m_lambda = slice(solution, ndof, static_cast<ssize_t>(solution.size()) - ndof);
+    store_accelerations(solution);
+}
+
+void DynamicsSystem::store_accelerations(SimpleArray<double> const & qdd)
+{
     for (ssize_t i = 0; i < static_cast<ssize_t>(nbody()); ++i)
     {
         m_bodies[i]->set_acceleration(segment<Vector3>(qdd, i * 7));
@@ -872,6 +898,8 @@ void DynamicsSystem::init()
     update_joints(m_sim_time);
     build_system();
     compute_accelerations();
+    // Seed force history from the assembled initial state.
+    accept_force_elements();
 }
 
 void DynamicsSystem::solve()
@@ -888,10 +916,20 @@ void DynamicsSystem::solve()
     }
 }
 
+double DynamicsSystem::step_end_time() const
+{
+    double const t_end = m_sim_time + m_dt;
+    if (!(t_end > m_sim_time) || !std::isfinite(t_end))
+    {
+        throw std::runtime_error("[MBS] output step cannot advance the clock at t=" + std::to_string(m_sim_time));
+    }
+    return t_end;
+}
+
 // Kinematic analysis: positions, then the velocities Cq [v; p_dot] = -Ct (Haug Sec. 9.6).
 void DynamicsSystem::solve_kinematic()
 {
-    m_sim_time += m_dt;
+    m_sim_time = step_end_time();
     solve_position(m_sim_time, 200, 1e-10);
 
     update_bodies_from_state();
@@ -904,24 +942,37 @@ void DynamicsSystem::solve_kinematic()
     }
     update_bodies_from_state();
     compute_accelerations();
+    accept_force_elements();
 }
 
 void DynamicsSystem::solve_dynamic()
 {
-    switch (m_integrator)
+    double const t_end = step_end_time();
+    save_force_evaluations();
+    try
     {
-    case IntegratorKind::RK4: step_rk4(); break;
-    case IntegratorKind::RK45: step_rk45(); break;
+        switch (m_integrator)
+        {
+        case IntegratorKind::RK4: step_rk4(t_end); break;
+        case IntegratorKind::RK45: step_rk45(t_end); break;
+        }
     }
-    after_step();
+    catch (...)
+    {
+        update_bodies_from_state();
+        update_joints(m_sim_time);
+        for (auto const & element : m_force_elements)
+        {
+            element->restore_evaluation();
+        }
+        throw;
+    }
 }
 
 void DynamicsSystem::after_step()
 {
-    compute_accelerations();
     // Divergence check every 100 steps.
-    ++m_step_count;
-    if (m_step_count % 100 == 0)
+    if ((m_step_count + 1) % 100 == 0)
     {
         for (ssize_t i = 0; i < static_cast<ssize_t>(nbody()); ++i)
         {
@@ -932,22 +983,25 @@ void DynamicsSystem::after_step()
             }
         }
     }
+    compute_accelerations();
+    ++m_step_count;
+}
+
+void DynamicsSystem::build_stage(double t)
+{
+    update_joints(t);
+    build_system();
 }
 
 // The derivative of the state array: [v, a, p_dot, p_ddot] per body.
-void DynamicsSystem::dynamic_function(SimpleArray<double> const & q_in, SimpleArray<double> & qd_out, double t)
+SimpleArray<double> DynamicsSystem::dynamic_function(SimpleArray<double> const & q_in, SimpleArray<double> & qd_out, double t)
 {
     for (ssize_t i = 0; i < static_cast<ssize_t>(nbody()); ++i)
     {
         m_bodies[i]->update(vector3_at(q_in, i, STATE_R), vector3_at(q_in, i, STATE_V), quaternion_at(q_in, i, STATE_P), quaternion_at(q_in, i, STATE_PDOT));
     }
-    for (auto & jt : m_joints)
-    {
-        jt->set_time(t);
-        jt->update();
-    }
-    build_system();
-    SimpleArray<double> const ans = robust_solve(m_matrix, m_rhs);
+    build_stage(t);
+    SimpleArray<double> ans = robust_solve(m_matrix, m_rhs);
     for (ssize_t i = 0; i < static_cast<ssize_t>(nbody()); ++i)
     {
         put(qd_out, i, STATE_R, vector3_at(q_in, i, STATE_V));
@@ -955,6 +1009,7 @@ void DynamicsSystem::dynamic_function(SimpleArray<double> const & q_in, SimpleAr
         put(qd_out, i, STATE_P, quaternion_at(q_in, i, STATE_PDOT));
         put(qd_out, i, STATE_PDOT, segment<Quaternion>(ans, i * 7 + 3));
     }
+    return ans;
 }
 
 namespace

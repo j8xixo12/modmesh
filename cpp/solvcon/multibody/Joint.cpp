@@ -166,6 +166,11 @@ Joint::Joint(uint32_t type, Vector3 const & pi, Vector3 const & pj, Vector3 cons
     }
 }
 
+JointPtr Joint::rebind(BodyPtr body_i, BodyPtr body_j) const
+{
+    return std::make_shared<Joint>(m_type, m_pi, m_pj, m_qi, m_qj, m_ai, m_aj, std::move(body_i), std::move(body_j), m_dist_length, m_drive);
+}
+
 void Joint::update()
 {
     m_tbi_i = m_body_i->tbi();

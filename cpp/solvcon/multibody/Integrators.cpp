@@ -78,7 +78,34 @@ void normalize_quaternions(SimpleArray<double> & q, double floor)
 
 } /* end namespace */
 
-void DynamicsSystem::step_rk4()
+void DynamicsSystem::finish_dynamic_step(SimpleArray<double> & q, double t, SimpleArray<double> * next_derivative)
+{
+    /* Endpoint callbacks see the candidate state and clock. Keep the previous
+     * state buffer until those callbacks succeed. */
+    double const previous_time = m_sim_time;
+    m_q.swap(q);
+    m_sim_time = t;
+    try
+    {
+        if (next_derivative)
+        {
+            store_dynamic_solution(dynamic_function(m_q, *next_derivative, t));
+        }
+        else
+        {
+            after_step();
+        }
+    }
+    catch (...)
+    {
+        m_q.swap(q);
+        m_sim_time = previous_time;
+        throw;
+    }
+    accept_force_elements();
+}
+
+void DynamicsSystem::step_rk4(double t_end)
 {
     SimpleArray<double> q_temp(m_q);
     SimpleArray<double> k1(m_q), k2(m_q), k3(m_q), k4(m_q);
@@ -100,21 +127,20 @@ void DynamicsSystem::step_rk4()
     {
         q_temp[e] = m_q[e] + dt * k3[e];
     }
-    dynamic_function(q_temp, k4, m_sim_time + dt);
+    dynamic_function(q_temp, k4, t_end);
     for (ssize_t e = 0; e < n; ++e)
     {
         double const qd = (1.0 / 6.0) * (k1[e] + 2.0 * k2[e] + 2.0 * k3[e] + k4[e]);
-        m_q[e] = m_q[e] + qd * dt;
+        q_temp[e] = m_q[e] + qd * dt;
     }
-    m_sim_time += dt;
-    normalize_quaternions(m_q, 1e-12);
-    update_bodies_from_state();
+    normalize_quaternions(q_temp, 1e-12);
+    finish_dynamic_step(q_temp, t_end);
 }
 
 // Dormand-Prince 5(4) on the stabilized first-order system, with adaptive
 // internal steps that end exactly at sim_time + dt.  The error norm is the
 // maximum over the components of |err| / (atol + rtol max(|y_n|, |y_{n+1}|)).
-void DynamicsSystem::step_rk45()
+void DynamicsSystem::step_rk45(double t_end)
 {
     static constexpr double c2 = 1.0 / 5, c3 = 3.0 / 10, c4 = 4.0 / 5, c5 = 8.0 / 9;
     static constexpr double a21 = 1.0 / 5;
@@ -138,17 +164,20 @@ void DynamicsSystem::step_rk45()
         }
         return out;
     };
-    double const t_end = m_sim_time + m_dt;
     double h = (m_rk45_h > 0.0) ? std::min(m_rk45_h, m_dt) : m_dt;
     m_rk45_substeps = 0;
     m_rk45_rejected = 0;
     SimpleArray<double> k1(m_q), k2(m_q), k3(m_q), k4(m_q), k5(m_q), k6(m_q), k7(m_q);
     dynamic_function(m_q, k1, m_sim_time);
-    while (m_sim_time < t_end - 1e-14 * std::max(1.0, std::fabs(t_end)))
+    while (m_sim_time < t_end)
     {
         bool const last = (m_sim_time + h >= t_end);
         double const hs = last ? t_end - m_sim_time : h;
         double const t = m_sim_time;
+        if (t + hs <= t)
+        {
+            throw std::runtime_error("[MBS] rk45: step size underflow at t=" + std::to_string(t));
+        }
         dynamic_function(comb(m_q, hs, {{a21, &k1}}), k2, t + c2 * hs);
         dynamic_function(comb(m_q, hs, {{a31, &k1}, {a32, &k2}}), k3, t + c3 * hs);
         dynamic_function(comb(m_q, hs, {{a41, &k1}, {a42, &k2}, {a43, &k3}}), k4, t + c4 * hs);
@@ -161,23 +190,24 @@ void DynamicsSystem::step_rk45()
         {
             double const est = hs * (e1 * k1[e] + e3 * k3[e] + e4 * k4[e] + e5 * k5[e] + e6 * k6[e] + e7 * k7[e]);
             double const sc = m_rk45_atol + m_rk45_rtol * std::max(std::abs(m_q[e]), std::abs(y1[e]));
-            err = std::max(err, std::abs(est) / sc);
-        }
-        if (!std::isfinite(err))
-        {
-            err = 1e10;
+            double const ratio = std::abs(est) / sc;
+            if (!std::isfinite(ratio))
+            {
+                err = 1e10;
+                break;
+            }
+            err = std::max(err, ratio);
         }
         double const factor = (err == 0.0) ? 5.0 : std::min(5.0, std::max(0.2, 0.9 * std::pow(err, -0.2)));
         if (err <= 1.0)
         {
-            m_q = std::move(y1);
-            m_sim_time = last ? t_end : t + hs;
-            normalize_quaternions(m_q, 0.0);
-            // First same as last, after the renormalization.
-            dynamic_function(m_q, k1, m_sim_time);
+            normalize_quaternions(y1, 0.0);
+            // Reuse the normalized endpoint derivative on the next trial.
+            finish_dynamic_step(y1, last ? t_end : t + hs, last ? nullptr : &k1);
             ++m_rk45_substeps;
             if (!last)
             {
+                save_force_evaluations();
                 h = hs * factor;
             }
             else
@@ -190,17 +220,12 @@ void DynamicsSystem::step_rk45()
         {
             ++m_rk45_rejected;
             h = hs * factor;
-            if (h < 1e-12 * m_dt)
+            if (h < 1e-12 * m_dt || t + h <= t)
             {
                 throw std::runtime_error("[MBS] rk45: step size underflow at t=" + std::to_string(t));
             }
         }
     }
-    if (m_rk45_h <= 0.0)
-    {
-        m_rk45_h = h;
-    }
-    update_bodies_from_state();
 }
 
 } /* end namespace multibody */

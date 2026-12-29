@@ -56,8 +56,19 @@ public:
     ForceElement & operator=(ForceElement &&) = delete;
     virtual ~ForceElement() = default;
 
-    /// Compute the loads from the current body states.
+    /**
+     * Reconstruct a supported suspension element at a new design pose.
+     * @param body_i Replacement for body i.
+     * @param body_j Replacement for body j.
+     * @return A new element bound to the replacement bodies.
+     * @throws std::invalid_argument for unsupported derived element types.
+     */
+    virtual std::shared_ptr<ForceElement> rebind(BodyPtr body_i, BodyPtr body_j) const;
+
+    /// Compute the loads from the current body states without advancing history.
     virtual void compute();
+    /// Store history after compute() at an accepted state and time.
+    virtual void accept() {}
     /// Time for the actuator functions; the system sets it before compute().
     void set_time(double t) { m_time = t; }
 
@@ -73,6 +84,9 @@ public:
 
 protected:
 
+    virtual void save_evaluation() noexcept;
+    virtual void restore_evaluation() noexcept;
+
     double m_time = 0.0;
     BodyPtr m_body_i;
     BodyPtr m_body_j;
@@ -87,6 +101,18 @@ protected:
     Vector3 m_torque_i;
     Vector3 m_torque_j;
 
+private:
+
+    friend class DynamicsSystem;
+
+    struct Evaluation
+    {
+        double time = 0.0;
+        Vector3 force_i, force_j, torque_i, torque_j;
+    }; /* end struct Evaluation */
+
+    Evaluation m_saved_evaluation;
+
 }; /* end class ForceElement */
 
 using ForceElementPtr = std::shared_ptr<ForceElement>;
@@ -96,7 +122,8 @@ using ForceElementPtr = std::shared_ptr<ForceElement>;
  * theta is the cumulative angle from f_i (perpendicular to h_i on body i) to
  * f_j (perpendicular to h_j on body j) about h_i, theta0 its value at
  * construction.  n = k (theta - theta0) + c theta_dot - T(t), and the virtual
- * work is -n d theta.
+ * work is -n d theta. Unwrapping assumes less than pi of rotation between
+ * accepted states.
  */
 class RotationalSDA
     : public ForceElement
@@ -109,19 +136,26 @@ public:
      * @param torque  Actuator torque T(t) on body j.
      */
     RotationalSDA(BodyPtr body_i, BodyPtr body_j, Vector3 const & axis_i, Vector3 const & axis_j, double k, double c, DriveFunction torque);
+    ForceElementPtr rebind(BodyPtr body_i, BodyPtr body_j) const override;
     void compute() override;
+    void accept() override { m_theta_accepted = m_theta; }
     double angle() const { return m_theta - m_theta0; }
 
 private:
 
+    void save_evaluation() noexcept override;
+    void restore_evaluation() noexcept override;
     void frames(Vector3 & fi, Vector3 & gi, Vector3 & fj) const;
 
+    Vector3 m_axis_i, m_axis_j;
     Vector3 m_fi; ///< Body frame of body i.
     Vector3 m_gi; ///< Body frame of body i.
     Vector3 m_fj; ///< Body frame of body j.
     DriveFunction m_torque_fn;
     double m_theta = 0.0;
     double m_theta0 = 0.0;
+    double m_theta_accepted = 0.0;
+    double m_theta_saved = 0.0;
 
 }; /* end class RotationalSDA */
 
@@ -153,21 +187,27 @@ public:
     Bushing(BodyPtr body_i, BodyPtr body_j, Vector3 const & point_i, Vector3 const & point_j, SimpleArray<double> const & stiffness, SimpleArray<double> const & damping, Matrix3 const & frame);
     void compute() override;
     /// Translational deformation delta in frame B.
-    Vector3 const & translation() const { return m_delta; }
+    Vector3 const & translation() const { return m_sample.delta; }
     /// Rotational deformation theta in frame B.
-    Vector3 const & rotation() const { return m_rotation; }
+    Vector3 const & rotation() const { return m_sample.rotation; }
 
 private:
 
+    void save_evaluation() noexcept override;
+    void restore_evaluation() noexcept override;
     void relative(Vector3 & delta, Vector3 & theta, Matrix3 & r_rel) const;
+
+    struct DeformationSample
+    {
+        Vector3 delta, rotation;
+    }; /* end struct DeformationSample */
 
     SimpleArray<double> m_stiffness;
     SimpleArray<double> m_damping;
     Matrix3 m_frame;
     Matrix3 m_r0 = Matrix3::identity();
     Vector3 m_delta0;
-    Vector3 m_delta;
-    Vector3 m_rotation;
+    DeformationSample m_sample, m_saved_sample;
 
 }; /* end class Bushing */
 
@@ -200,20 +240,28 @@ public:
     /// The damper force F(v) of the curve (N, tension positive).
     double damper_force(double velocity) const;
     /// Length L (m) and rate dL/dt (m/s) at the last evaluation.
-    double length() const { return m_length; }
-    double length_rate() const { return m_length_rate; }
+    double length() const { return m_sample.length; }
+    double length_rate() const { return m_sample.length_rate; }
     /// Damper force (N) at the last evaluation.
-    double last_damper_force() const { return m_damper_force; }
+    double last_damper_force() const { return m_sample.damper_force; }
     std::vector<double> const & velocities() const { return m_velocities; }
     std::vector<double> const & forces() const { return m_forces; }
 
 private:
 
+    void save_evaluation() noexcept override;
+    void restore_evaluation() noexcept override;
+
+    struct DamperSample
+    {
+        double length = 0.0;
+        double length_rate = 0.0;
+        double damper_force = 0.0;
+    }; /* end struct DamperSample */
+
     std::vector<double> m_velocities;
     std::vector<double> m_forces;
-    double m_length = 0.0;
-    double m_length_rate = 0.0;
-    double m_damper_force = 0.0;
+    DamperSample m_sample, m_saved_sample;
 
 }; /* end class CurveDamper */
 
@@ -240,27 +288,36 @@ public:
      * @throws std::invalid_argument if a rate is negative or min_length >= max_length.
      */
     LengthStop(BodyPtr body_i, BodyPtr body_j, Vector3 const & point_i, Vector3 const & point_j, double min_length, double max_length, double k, double k2, double c);
+    ForceElementPtr rebind(BodyPtr body_i, BodyPtr body_j) const override;
     void compute() override;
     /// Current length L (m).
-    double length() const { return m_length; }
+    double length() const { return m_sample.length; }
     /// Penetration past the engaged limit (m); 0 between the limits.
-    double penetration() const { return m_penetration; }
+    double penetration() const { return m_sample.penetration; }
     /// Stop force magnitude (N) at the last evaluation.
-    double stop_force() const { return m_stop_force; }
+    double stop_force() const { return m_sample.stop_force; }
     /// -1 at the bump stop (L < L_min), +1 at the droop stop (L > L_max), else 0.
-    int engaged() const { return m_engaged; }
+    int engaged() const { return m_sample.engaged; }
     double min_length() const { return m_min_length; }
     double max_length() const { return m_max_length; }
 
 private:
 
+    void save_evaluation() noexcept override;
+    void restore_evaluation() noexcept override;
+
+    struct StopSample
+    {
+        double length = 0.0;
+        double penetration = 0.0;
+        double stop_force = 0.0;
+        int engaged = 0;
+    }; /* end struct StopSample */
+
     double m_min_length;
     double m_max_length;
     double m_k2;
-    double m_length = 0.0;
-    double m_penetration = 0.0;
-    double m_stop_force = 0.0;
-    int m_engaged = 0;
+    StopSample m_sample, m_saved_sample;
 
 }; /* end class LengthStop */
 
@@ -286,7 +343,7 @@ private:
  * - The relaxation length sigma > 0: the slip angle of the force lags the
  *   kinematic one, d(alpha')/dx = (alpha - alpha')/sigma over the rolled
  *   distance x.  The lag is exact for a constant alpha over one step from
- *   the value that commit() stores after each accepted step.
+ *   the value stored after each accepted step.
  * - A longitudinal force demand ratio r (set_longitudinal()): F_x = r F_z,
  *   at most mu F_z, along the rolling direction; the side force keeps
  *   mu_y F_z = sqrt((mu F_z)^2 - F_x^2) (the friction circle).
@@ -319,32 +376,40 @@ public:
     /// Store the lagged slip angle at the end of an accepted step.
     void commit();
     void compute() override;
-    Vector3 point_j() const override { return m_contact; }
-    double vertical_force() const { return m_fz; }
-    double slip_angle() const { return m_alpha; }
+    void accept() override;
+    Vector3 point_j() const override { return m_sample.contact; }
+    double vertical_force() const { return m_sample.fz; }
+    double slip_angle() const { return m_sample.alpha; }
     /// The lagged slip angle of the side force (rad).
-    double force_slip_angle() const { return m_alpha_force; }
-    double lateral_force() const { return m_fy; }
-    double longitudinal_force() const { return m_fx; }
+    double force_slip_angle() const { return m_sample.alpha_force; }
+    double lateral_force() const { return m_sample.fy; }
+    double longitudinal_force() const { return m_sample.fx; }
     /// Normal deflection (m); negative when the tire is off the road.
-    double deflection() const { return m_deflection; }
-    bool in_contact() const { return m_fz > 0.0; }
+    double deflection() const { return m_sample.deflection; }
+    bool in_contact() const { return m_sample.fz > 0.0; }
 
 private:
+
+    void save_evaluation() noexcept override;
+    void restore_evaluation() noexcept override;
+
+    struct ContactSample
+    {
+        Vector3 contact;
+        double fz = 0.0;
+        double alpha = 0.0;
+        double alpha_force = 0.0;
+        double fy = 0.0;
+        double fx = 0.0;
+        double deflection = 0.0;
+    }; /* end struct ContactSample */
 
     Vector3 m_spin; ///< Wheel frame, unit.
     double m_radius;
     double m_c_alpha;
     double m_mu;
     double m_road_z;
-    Vector3 m_contact;
-    double m_fz = 0.0;
-    double m_alpha = 0.0;
-    double m_alpha_force = 0.0;
-    double m_fy = 0.0;
-    double m_fx = 0.0;
-    double m_vh = 0.0;
-    double m_deflection = 0.0;
+    ContactSample m_sample, m_saved_sample;
     std::optional<MagicFormulaTire> m_mf;
     double m_relaxation = 0.0;
     double m_fx_ratio = 0.0;

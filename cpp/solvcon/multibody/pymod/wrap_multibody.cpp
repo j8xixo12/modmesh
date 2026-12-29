@@ -849,8 +849,8 @@ void wrap_factories(py::module & mod)
         "Point-contact tire (Haug 12.5): spring-damper along the road normal without tension "
         "(the tire leaves the road), slip-angle lateral force -c_alpha*alpha capped by mu*Fz. "
         "Options: magic_formula (a MagicFormulaTire) replaces the linear-saturated side force "
-        "and turns the longitudinal demand into a slip ratio; relaxation_length > 0 lags the slip angle over the rolled distance (call "
-        "commit_tire after each step). "
+        "and turns the longitudinal demand into a slip ratio; relaxation_length > 0 lags the slip angle over the rolled distance. "
+        "Accepted steps commit the lag automatically; commit_tire remains available. "
         "The road is the plane z = road_z, or, with road_height h(t) and road_slope b(t) "
         "(DriveFunctions), the effective plane through (x_w, y_w, h) with the normal "
         "(-sin b, 0, cos b). radius is the free radius; the wheel body origin is the wheel "
@@ -891,7 +891,7 @@ void wrap_factories(py::module & mod)
             tire->commit();
         },
         py::arg("tire"),
-        "Store the lagged slip angle of a tire at the end of an accepted step (relaxation).");
+        "Seed or commit the lagged slip angle. Accepted solver steps already commit this value.");
     mod.def(
         "set_tire_longitudinal",
         [](mb::ForceElementPtr const & fe, double ratio)

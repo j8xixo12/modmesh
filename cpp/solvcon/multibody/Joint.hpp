@@ -69,6 +69,14 @@ public:
     Joint & operator=(Joint &&) = delete;
     ~Joint() = default;
 
+    /**
+     * Reconstruct the joint in a new assembly at its design pose.
+     * @param body_i Replacement for body i.
+     * @param body_j Replacement for body j.
+     * @return A new joint bound to the replacement bodies.
+     */
+    std::shared_ptr<Joint> rebind(BodyPtr body_i, BodyPtr body_j) const;
+
     /// Evaluate the rows at the current body states and time.
     void update();
     void set_time(double t) { m_time = t; }

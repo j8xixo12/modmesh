@@ -9,6 +9,7 @@
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <typeinfo>
 
 namespace solvcon
 {
@@ -26,6 +27,29 @@ ForceElement::ForceElement(BodyPtr body_i, BodyPtr body_j, Vector3 const & point
     , m_free_length(free_length)
     , m_actuator_force(actuator_force)
 {
+}
+
+ForceElementPtr ForceElement::rebind(BodyPtr body_i, BodyPtr body_j) const
+{
+    if (typeid(*this) != typeid(ForceElement))
+    {
+        throw std::invalid_argument("unsupported suspension force element");
+    }
+    return std::make_shared<ForceElement>(std::move(body_i), std::move(body_j), m_point_i, m_point_j, m_k, m_c, m_free_length, m_actuator_force);
+}
+
+void ForceElement::save_evaluation() noexcept
+{
+    m_saved_evaluation = {m_time, m_force_i, m_force_j, m_torque_i, m_torque_j};
+}
+
+void ForceElement::restore_evaluation() noexcept
+{
+    m_time = m_saved_evaluation.time;
+    m_force_i = m_saved_evaluation.force_i;
+    m_force_j = m_saved_evaluation.force_j;
+    m_torque_i = m_saved_evaluation.torque_i;
+    m_torque_j = m_saved_evaluation.torque_j;
 }
 
 void ForceElement::compute()
@@ -58,6 +82,8 @@ Vector3 ForceElement::point_j() const { return m_body_j->position() + transpose_
 
 RotationalSDA::RotationalSDA(BodyPtr body_i, BodyPtr body_j, Vector3 const & axis_i, Vector3 const & axis_j, double k, double c, DriveFunction torque)
     : ForceElement(std::move(body_i), std::move(body_j), Vector3(), Vector3(), k, c, 0.0, 0.0)
+    , m_axis_i(axis_i)
+    , m_axis_j(axis_j)
     , m_torque_fn(std::move(torque))
 {
     Vector3 gj_unused;
@@ -67,6 +93,12 @@ RotationalSDA::RotationalSDA(BodyPtr body_i, BodyPtr body_j, Vector3 const & axi
     frames(fi, gi, fj);
     m_theta = std::atan2(dot(gi, fj), dot(fi, fj));
     m_theta0 = m_theta;
+    m_theta_accepted = m_theta;
+}
+
+ForceElementPtr RotationalSDA::rebind(BodyPtr body_i, BodyPtr body_j) const
+{
+    return std::make_shared<RotationalSDA>(std::move(body_i), std::move(body_j), m_axis_i, m_axis_j, m_k, m_c, m_torque_fn);
 }
 
 void RotationalSDA::frames(Vector3 & fi, Vector3 & gi, Vector3 & fj) const
@@ -74,6 +106,18 @@ void RotationalSDA::frames(Vector3 & fi, Vector3 & gi, Vector3 & fj) const
     fi = transpose_mul(m_body_i->tbi(), m_fi);
     gi = transpose_mul(m_body_i->tbi(), m_gi);
     fj = transpose_mul(m_body_j->tbi(), m_fj);
+}
+
+void RotationalSDA::save_evaluation() noexcept
+{
+    ForceElement::save_evaluation();
+    m_theta_saved = m_theta;
+}
+
+void RotationalSDA::restore_evaluation() noexcept
+{
+    ForceElement::restore_evaluation();
+    m_theta = m_theta_saved;
 }
 
 void RotationalSDA::compute()
@@ -84,7 +128,7 @@ void RotationalSDA::compute()
     double const c = dot(fi, fj);
     double const s = dot(gi, fj);
     double const raw = std::atan2(s, c);
-    m_theta = raw + two_pi * std::round((m_theta - raw) / two_pi);
+    m_theta = raw + two_pi * std::round((m_theta_accepted - raw) / two_pi);
     // d theta = (d pi_i - d pi_j) . w, the same derivation as the rotational driver.
     Vector3 const w = (c * cross(gi, fj) - s * cross(fi, fj)) / (c * c + s * s);
     double const theta_dot = dot(m_body_i->angular_velocity() - m_body_j->angular_velocity(), w);
@@ -144,6 +188,18 @@ Bushing::Bushing(BodyPtr body_i, BodyPtr body_j, Vector3 const & point_i, Vector
     m_r0 = r_rel;
 }
 
+void Bushing::save_evaluation() noexcept
+{
+    ForceElement::save_evaluation();
+    m_saved_sample = m_sample;
+}
+
+void Bushing::restore_evaluation() noexcept
+{
+    ForceElement::restore_evaluation();
+    m_sample = m_saved_sample;
+}
+
 void Bushing::relative(Vector3 & delta, Vector3 & theta, Matrix3 & r_rel) const
 {
     Matrix3 const & tbi_i = m_body_i->tbi();
@@ -190,8 +246,7 @@ void Bushing::compute()
         }
         load[r] = -kq - cv;
     }
-    m_delta = delta;
-    m_rotation = theta;
+    m_sample = {delta, theta};
 
     Vector3 const fj = ab * Vector3(load[0], load[1], load[2]);
     Vector3 const tj = ab * Vector3(load[3], load[4], load[5]);
@@ -229,6 +284,18 @@ CurveDamper::CurveDamper(BodyPtr body_i, BodyPtr body_j, Vector3 const & point_i
     }
 }
 
+void CurveDamper::save_evaluation() noexcept
+{
+    ForceElement::save_evaluation();
+    m_saved_sample = m_sample;
+}
+
+void CurveDamper::restore_evaluation() noexcept
+{
+    ForceElement::restore_evaluation();
+    m_sample = m_saved_sample;
+}
+
 double CurveDamper::damper_force(double velocity) const
 {
     auto const & vs = m_velocities;
@@ -246,19 +313,18 @@ void CurveDamper::compute()
     Vector3 const arm_i = transpose_mul(m_body_i->tbi(), m_point_i);
     Vector3 const arm_j = transpose_mul(m_body_j->tbi(), m_point_j);
     Vector3 const d = (m_body_j->position() + arm_j) - (m_body_i->position() + arm_i);
-    m_length = norm(d);
-    if (m_length < 1e-12)
+    m_sample = {norm(d)};
+    if (m_sample.length < 1e-12)
     {
         m_force_i = m_force_j = m_torque_i = m_torque_j = Vector3();
-        m_length_rate = m_damper_force = 0.0;
         return;
     }
-    Vector3 const n = d / m_length;
+    Vector3 const n = d / m_sample.length;
     Vector3 const vi = m_body_i->velocity() + cross(m_body_i->angular_velocity(), arm_i);
     Vector3 const vj = m_body_j->velocity() + cross(m_body_j->angular_velocity(), arm_j);
-    m_length_rate = dot(vj - vi, n);
-    m_damper_force = damper_force(m_length_rate);
-    double const tension = m_k * (m_length - m_free_length) + m_damper_force;
+    m_sample.length_rate = dot(vj - vi, n);
+    m_sample.damper_force = damper_force(m_sample.length_rate);
+    double const tension = m_k * (m_sample.length - m_free_length) + m_sample.damper_force;
     m_force_i = tension * n;
     m_force_j = -tension * n;
     m_torque_i = cross(arm_i, m_force_i);
@@ -281,49 +347,64 @@ LengthStop::LengthStop(BodyPtr body_i, BodyPtr body_j, Vector3 const & point_i, 
     }
 }
 
+ForceElementPtr LengthStop::rebind(BodyPtr body_i, BodyPtr body_j) const
+{
+    return std::make_shared<LengthStop>(std::move(body_i), std::move(body_j), m_point_i, m_point_j, m_min_length, m_max_length, m_k, m_k2, m_c);
+}
+
+void LengthStop::save_evaluation() noexcept
+{
+    ForceElement::save_evaluation();
+    m_saved_sample = m_sample;
+}
+
+void LengthStop::restore_evaluation() noexcept
+{
+    ForceElement::restore_evaluation();
+    m_sample = m_saved_sample;
+}
+
 void LengthStop::compute()
 {
     Vector3 const arm_i = transpose_mul(m_body_i->tbi(), m_point_i);
     Vector3 const arm_j = transpose_mul(m_body_j->tbi(), m_point_j);
     Vector3 const d = (m_body_j->position() + arm_j) - (m_body_i->position() + arm_i);
-    m_length = norm(d);
+    m_sample = {norm(d)};
     m_force_i = m_force_j = m_torque_i = m_torque_j = Vector3();
-    m_penetration = m_stop_force = 0.0;
-    m_engaged = 0;
-    if (m_length < 1e-12)
+    if (m_sample.length < 1e-12)
     {
         return;
     }
-    Vector3 const n = d / m_length;
+    Vector3 const n = d / m_sample.length;
     Vector3 const vi = m_body_i->velocity() + cross(m_body_i->angular_velocity(), arm_i);
     Vector3 const vj = m_body_j->velocity() + cross(m_body_j->angular_velocity(), arm_j);
     double const length_dot = dot(vj - vi, n);
     // sign = +1 pushes the points apart (bump stop), -1 pulls them together.
     double sign = 0.0;
     double rate = 0.0;
-    if (m_length < m_min_length)
+    if (m_sample.length < m_min_length)
     {
-        m_engaged = -1;
+        m_sample.engaged = -1;
         sign = 1.0;
-        m_penetration = m_min_length - m_length;
+        m_sample.penetration = m_min_length - m_sample.length;
         rate = -length_dot;
     }
-    else if (m_length > m_max_length)
+    else if (m_sample.length > m_max_length)
     {
-        m_engaged = 1;
+        m_sample.engaged = 1;
         sign = -1.0;
-        m_penetration = m_length - m_max_length;
+        m_sample.penetration = m_sample.length - m_max_length;
         rate = length_dot;
     }
     else
     {
         return;
     }
-    double const pen = m_penetration;
+    double const pen = m_sample.penetration;
     // A stop only pushes: the damping term never makes it pull.
-    m_stop_force = std::max(0.0, m_k * pen + m_k2 * pen * pen + m_c * rate);
+    m_sample.stop_force = std::max(0.0, m_k * pen + m_k2 * pen * pen + m_c * rate);
     // Tension (pulls together) is -sign * force, as in ForceElement::compute().
-    double const tension = -sign * m_stop_force;
+    double const tension = -sign * m_sample.stop_force;
     m_force_i = tension * n;
     m_force_j = -tension * n;
     m_torque_i = cross(arm_i, m_force_i);
@@ -362,9 +443,33 @@ void TireForce::set_relaxation_length(double length)
 
 void TireForce::commit()
 {
-    m_alpha_committed = m_alpha_force;
+    if (m_committed && m_time <= m_time_committed)
+    {
+        return;
+    }
+    m_alpha_committed = m_sample.alpha_force;
     m_time_committed = m_time;
     m_committed = true;
+}
+
+void TireForce::accept()
+{
+    if (m_relaxation > 0.0)
+    {
+        commit();
+    }
+}
+
+void TireForce::save_evaluation() noexcept
+{
+    ForceElement::save_evaluation();
+    m_saved_sample = m_sample;
+}
+
+void TireForce::restore_evaluation() noexcept
+{
+    ForceElement::restore_evaluation();
+    m_sample = m_saved_sample;
 }
 
 void TireForce::compute()
@@ -384,69 +489,64 @@ void TireForce::compute()
     Vector3 down = -n - dot(-n, s) * s;
     double const dn = norm(down);
     m_force_i = m_force_j = m_torque_i = m_torque_j = Vector3();
-    m_fz = 0.0;
-    m_alpha = 0.0;
-    m_fy = 0.0;
-    m_fx = 0.0;
+    m_sample = ContactSample{};
+    m_sample.alpha_force = m_committed ? m_alpha_committed : 0.0;
     if (dn < 1e-9)
     {
         // A wheel plane parallel to the road has no defined contact point.
-        m_contact = rw;
-        m_deflection = 0.0;
+        m_sample.contact = rw;
         return;
     }
     down /= dn;
-    m_contact = rw + m_radius * down;
+    m_sample.contact = rw + m_radius * down;
     Vector3 const p0(rw[0], rw[1], h);
-    m_deflection = dot(p0 - m_contact, n);
-    if (m_deflection <= 0.0)
+    m_sample.deflection = dot(p0 - m_sample.contact, n);
+    if (m_sample.deflection <= 0.0)
     {
-        m_alpha_force = m_committed ? m_alpha_committed : 0.0;
         return;
     }
-    Vector3 const arm = m_contact - rw;
+    Vector3 const arm = m_sample.contact - rw;
     Vector3 const vc = m_body_j->velocity() + cross(wj, arm);
     // Normal approach rate relative to the moving plane (it rises at hd).
     double const vn = dot(vc, n) - hd * n[2];
-    m_fz = std::max(0.0, m_k * m_deflection - m_c * vn);
+    m_sample.fz = std::max(0.0, m_k * m_sample.deflection - m_c * vn);
     // Rolling direction in the road plane and the lateral direction.
     Vector3 hdir = cross(s, n);
     double const hn = norm(hdir);
-    Vector3 force = m_fz * n;
+    Vector3 force = m_sample.fz * n;
     if (hn > 1e-9 && (m_mf || m_c_alpha > 0.0))
     {
         hdir /= hn;
         Vector3 const l = cross(n, hdir);
         double const vh = dot(vc, hdir), vl = dot(vc, l);
-        m_vh = vh;
         if (std::fabs(vh) > 1e-6 || std::fabs(vl) > 1e-6)
         {
-            m_alpha = std::atan2(vl, std::fabs(vh));
+            m_sample.alpha = std::atan2(vl, std::fabs(vh));
         }
         // The slip angle of the force: the first-order lag over the
         // distance rolled since the last commit.
-        m_alpha_force = m_alpha;
+        m_sample.alpha_force = m_sample.alpha;
         if (m_relaxation > 0.0 && m_committed)
         {
             double const x = std::fabs(vh) * std::max(0.0, m_time - m_time_committed);
-            m_alpha_force = m_alpha + (m_alpha_committed - m_alpha) * std::exp(-x / m_relaxation);
+            m_sample.alpha_force = std::lerp(m_alpha_committed, m_sample.alpha, -std::expm1(-x / m_relaxation));
         }
         if (m_mf)
         {
-            MagicFormulaTire::Force const f = m_mf->force_for_demand(m_fz, m_fx_ratio * m_fz, m_alpha_force);
-            m_fx = f.fx;
-            m_fy = f.fy;
+            MagicFormulaTire::Force const f = m_mf->force_for_demand(m_sample.fz, m_fx_ratio * m_sample.fz, m_sample.alpha_force);
+            m_sample.fx = f.fx;
+            m_sample.fy = f.fy;
         }
         else
         {
-            double const cap = m_mu * m_fz;
-            m_fx = std::max(-cap, std::min(cap, m_fx_ratio * m_fz));
-            double const cap_y = std::sqrt(std::max(0.0, cap * cap - m_fx * m_fx));
-            m_fy = std::max(-cap_y, std::min(cap_y, -m_c_alpha * m_alpha_force));
+            double const cap = m_mu * m_sample.fz;
+            m_sample.fx = std::max(-cap, std::min(cap, m_fx_ratio * m_sample.fz));
+            double const cap_y = std::sqrt(std::max(0.0, cap * cap - m_sample.fx * m_sample.fx));
+            m_sample.fy = std::max(-cap_y, std::min(cap_y, -m_c_alpha * m_sample.alpha_force));
         }
         // The demand is along the travel: hdir = s x n points backward
         // for a spin axis to the other side (a mirrored wheel).
-        force += m_fy * l + (m_vh < 0.0 ? -m_fx : m_fx) * hdir;
+        force += m_sample.fy * l + (vh < 0.0 ? -m_sample.fx : m_sample.fx) * hdir;
     }
     m_force_j = force;
     m_torque_j = cross(arm, force);
