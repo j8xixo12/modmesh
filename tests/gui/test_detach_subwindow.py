@@ -15,6 +15,7 @@ import unittest
 from solvcon import testing
 
 try:
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication, QLabel, QSizeGrip
     from solvcon import pilot
     from solvcon.pilot import base
@@ -209,6 +210,28 @@ class DetachedReflectionTC(_PilotFixture, unittest.TestCase):
         self.assertTrue(controller._timer.isActive())
         self.assertGreater(_colored(self.app.window.figure.domain.widget),
                            0)
+
+    def test_domain_returns_to_a_short_subwindow(self):
+        sub = self.app.subwindow
+        sub.showNormal()
+        sub.resize(sub.width(), 1)
+        _settle()
+        self.app.detacher.detach()
+        window = self.app.detacher.window
+        window.resize(800, 600)
+        _settle()
+        canvas = self.app.window.figure.domain.widget
+        self.assertGreater(canvas.height(), 0)
+        window.close()
+        _settle()
+        self.assertIs(self.app.window, sub.widget())
+        self.assertFalse(canvas.size().isEmpty())
+
+        destroyed = []
+        canvas.destroyed.connect(lambda: destroyed.append(1))
+        self.app.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual([1], destroyed)
 
     def test_closing_the_app_while_out_stops_the_run(self):
         controller = self.app.controller

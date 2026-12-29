@@ -169,6 +169,10 @@ class DomainView(QWidget):
             note.setEnabled(False)
             layout.addWidget(note)
             return
+        # A zero-sized QRhiWidget skips the paint that switches it to the
+        # new window's graphics device. Closing the old window then leaves
+        # the view with a stale device pointer.
+        self.widget.setMinimumSize(1, 1)
         layout.addWidget(self.widget)
         # The view moves the camera only while a button is down, so taking
         # the other moves leaves its navigation alone.
