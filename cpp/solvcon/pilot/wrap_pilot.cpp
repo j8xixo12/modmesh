@@ -1015,9 +1015,9 @@ class SOLVCON_PYTHON_WRAPPER_VISIBILITY WrapRManager
             .def(
                 "exec",
                 [](wrapped_type & self)
-                {
-                    return self.core()->exec();
-                })
+                { return self.core()->exec(); },
+                py::call_guard<py::gil_scoped_release>(),
+                "Run the Qt event loop while Python worker threads continue.")
             .wrap_widget()
             .wrap_mainWindow()
             //

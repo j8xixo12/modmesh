@@ -10,6 +10,7 @@ import time
 import unittest
 
 from solvcon import pilot
+from solvcon import system
 from solvcon import testing
 
 if pilot.enable:
@@ -634,6 +635,35 @@ class ThreadManagerTC(unittest.TestCase):
         self.assertEqual(workflow.cancel_thread_id, workflow.thread_ids[0])
         self.assertNotEqual(workflow.cancel_thread_id, threading.get_ident())
         self.assertFalse(handle.cancel())
+
+    def test_idle_pilot_allows_python_worker_to_finish(self):
+        # Exiting the application loop would stop later loops in this worker.
+        script = """
+import time
+from PySide6 import QtCore
+from solvcon import pilot
+
+
+class Worker(QtCore.QThread):
+    def run(self):
+        time.sleep(0.05)
+
+
+manager = pilot.RManager.instance
+worker = Worker()
+worker.finished.connect(QtCore.QCoreApplication.quit,
+                        QtCore.Qt.QueuedConnection)
+QtCore.QTimer.singleShot(0, worker.start)
+QtCore.QTimer.singleShot(5000, lambda: QtCore.QCoreApplication.exit(1))
+status = manager.exec()
+worker.wait()
+raise SystemExit(status)
+"""
+        result = subprocess.run(
+            system.python_command('-c', script), capture_output=True,
+            env=dict(os.environ, QT_QPA_PLATFORM='offscreen'),
+            text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_process_exits_with_queued_work(self):
         if os.path.basename(sys.executable).lower() not in (
