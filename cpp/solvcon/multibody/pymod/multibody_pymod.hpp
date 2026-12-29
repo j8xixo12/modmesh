@@ -20,6 +20,7 @@ namespace python
 
 void initialize_multibody(pybind11::module & mod);
 void wrap_multibody(pybind11::module & mod);
+void wrap_track(pybind11::module & mod);
 
 } /* end namespace python */
 

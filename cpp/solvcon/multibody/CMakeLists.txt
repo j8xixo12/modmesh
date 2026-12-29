@@ -14,6 +14,14 @@ set(SOLVCON_MULTIBODY_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/TireModel.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ForceElement.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/DynamicsSystem.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Asphalt.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Brakes.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Contact.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/DryCompound.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Powertrain.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Schur.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Simulation.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Thermal.hpp
     CACHE FILEPATH "" FORCE)
 
 set(SOLVCON_MULTIBODY_SOURCES
@@ -26,6 +34,9 @@ set(SOLVCON_MULTIBODY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ForceElement.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/DynamicsSystem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Integrators.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Contact.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Schur.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/track/Simulation.cpp
     CACHE FILEPATH "" FORCE)
 
 set(SOLVCON_MULTIBODY_PYMODHEADERS
@@ -35,6 +46,7 @@ set(SOLVCON_MULTIBODY_PYMODHEADERS
 set(SOLVCON_MULTIBODY_PYMODSOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/pymod/multibody_pymod.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/pymod/wrap_multibody.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pymod/wrap_track.cpp
     CACHE FILEPATH "" FORCE)
 
 # The engine needs SVD, QR, and GEEV from the vendor LAPACK; without it the

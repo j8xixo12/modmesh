@@ -29,6 +29,7 @@ __all__ = [
     'FEATURE_ROAD_TIRE',
     'FEATURE_LENGTH_STOP',
     'FEATURE_CURVE_DAMPER',
+    'track',
     'Body',
     'Ground',
     'MobilizedBody',

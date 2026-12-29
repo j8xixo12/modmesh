@@ -27,6 +27,8 @@ void initialize_multibody(pybind11::module & mod)
     auto initialize_impl = [](pybind11::module & mod)
     {
         wrap_multibody(mod);
+        auto track = mod.def_submodule("track", "Dry asphalt vehicle experiment");
+        wrap_track(track);
     };
 
     OneTimeInitializer<multibody_pymod_tag>::me()(mod, initialize_impl);
