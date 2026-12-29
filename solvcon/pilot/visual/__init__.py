@@ -7,6 +7,7 @@
 from .. import _pilot_core as _pcore
 
 __all__, __getattr__, __dir__ = _pcore.lazy_exports(__name__, {
+    '_chassis': ['ChassisView'],
     '_colorizer': ['ColorBar', 'FieldColorizer', 'colormap'],
     '_domainview': ['DomainView'],
     '_mesh': ['MeshDrawer', 'MeshStyleStatus'],
@@ -14,6 +15,6 @@ __all__, __getattr__, __dir__ = _pcore.lazy_exports(__name__, {
     '_plot': ['LinePlotWidget', 'plot_array'],
     '_viewer': ['DomainViewer'],
     '_workspace_style': ['WORKSPACE_STYLE'],
-})
+}, ungated=('_chassis',))
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
