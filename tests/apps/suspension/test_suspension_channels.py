@@ -74,6 +74,65 @@ class ReplayChannelsTC(unittest.TestCase):
         for _, plot in _channels.DEFAULT_PLOTS:
             self.assertTrue(set(plot) <= keys)
 
+    def test_dynamic_channels_use_model_samples_and_display_units(self):
+        out = _replay()
+        model = np.arange(1.0, 4.0, dtype='float64')
+        wheels = np.arange(1.0, 13.0, dtype='float64').reshape(3, 4)
+        scalar_fields = (
+            ('vehicle_speed', 'speed', "km/h", 3.6),
+            ('yaw_rate', 'yaw_rate', "deg/s", 180.0 / math.pi),
+            ('steering_wheel', 'steering_wheel', "deg", 180.0 / math.pi),
+            ('throttle', 'throttle', "%", 100.0),
+            ('brake', 'pedal', "%", 100.0),
+            ('clutch', 'clutch', "%", 100.0),
+            ('rpm', 'rpm', "rpm", 1.0),
+            ('gear', 'gear', "1", 1.0),
+            ('steering_torque', 'steering_torque', "N m", 1.0),
+        )
+        wheel_fields = (
+            ('wheel_rate', 'omega', "rad/s", 1.0),
+            ('wheel_steer', 'steer', "deg", 180.0 / math.pi),
+            ('tire_fx', 'fx', "kN", 1e-3),
+            ('tire_fy', 'fy', "kN", 1e-3),
+            ('aligning', 'mz', "N m", 1.0),
+            ('utilization', 'use', "%", 100.0),
+            ('slip_x', 'slipx', "1", 1.0),
+            ('slip_y', 'slipy', "1", 1.0),
+            ('slip_vx', 'sx', "m/s", 1.0),
+            ('slip_vy', 'sy', "m/s", 1.0),
+            ('brake_torque', 'brake', "N m", 1.0),
+            ('drive_torque', 'drive', "N m", 1.0),
+        )
+        expected = {}
+        for index, (field, key, unit, scale) in enumerate(scalar_fields):
+            out[field] = model + 10.0 * index
+            expected[key] = (unit, out[field] * scale)
+        for index, (field, prefix, unit, scale) in enumerate(wheel_fields):
+            out[field] = wheels + 20.0 * index
+            for column, wheel in enumerate(('fl', 'fr', 'rl', 'rr')):
+                values = out[field][:, column] * scale
+                expected[f'{prefix}_{wheel}'] = (unit, values)
+
+        legacy = _channels.replay_channels(_replay())
+        channels = _channels.replay_channels(out)
+        self.assertEqual([*legacy, *expected], list(channels))
+        for key, (unit, values) in expected.items():
+            with self.subTest(key=key):
+                channel = channels[key]
+                self.assertEqual(unit, channel.unit)
+                self.assertFalse(channel.logged)
+                np.testing.assert_array_equal(out['time'], channel.time)
+                np.testing.assert_allclose(values, channel.values)
+        self.assertIn("carcass state", channels['slipx_fl'].label)
+
+    def test_partial_dynamic_replay_only_adds_available_fields(self):
+        out = _replay()
+        legacy = _channels.replay_channels(out)
+        out['tire_fx'] = np.zeros((3, 4), dtype='float64')
+        channels = _channels.replay_channels(out)
+        self.assertEqual(['fx_fl', 'fx_fr', 'fx_rl', 'fx_rr'],
+                         [key for key in channels if key not in legacy])
+
     def test_before_replay_keeps_the_starting_plots(self):
         self.assertEqual(_channels.DEFAULT_PLOTS,
                          _channels.default_plots(None))

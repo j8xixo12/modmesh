@@ -73,6 +73,17 @@ class Timeline(object):
         """The frame shown."""
         return self.nearest(self.time)
 
+    def sample_label(self, can_start_us=None):
+        """Show both clocks at the displayed sample, even during playback."""
+        if not self.count:
+            return "-- s"
+        index = self.index
+        seconds = self.times[index]
+        stamp = (f"CAN {can_start_us / 1e6 + seconds:.6f} s  |  "
+                 if can_start_us is not None else "")
+        return (f"{stamp}{seconds:.3f} / {self.times[-1]:.3f} s   "
+                f"({index + 1}/{self.count})")
+
     def interval(self):
         """``(start, end)`` (s) of the part that plays."""
         if not len(self.times):

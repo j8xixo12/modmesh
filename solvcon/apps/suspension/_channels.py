@@ -19,6 +19,9 @@ import numpy as np
 __all__ = [
     'CHANNELS',
     'DEFAULT_PLOTS',
+    'DYNAMIC_CHANNELS',
+    'THERMAL_CHANNELS',
+    'OPTIONAL_CHANNELS',
     'Channel',
     'axis_label',
     'default_plots',
@@ -101,10 +104,77 @@ def _catalog():
     return tuple(rows)
 
 
-#: Every channel a replay can have: ``(key, group, name, unit, reader)``.
+#: The legacy catalog: ``(key, group, name, unit, reader)``.
 #: The reader gives ``(time, values)`` of a replay result, or None for a
 #: result without the channel.
 CHANNELS = _catalog()
+
+
+def _dynamic_catalog():
+    rows = [
+        ('speed', "Motion", "speed, model", "km/h",
+         _model('vehicle_speed', 3.6)),
+        ('yaw_rate', "Motion", "yaw rate, model", "deg/s",
+         _model('yaw_rate', DEG)),
+        ('steering_wheel', "Motion", "steering wheel, model", "deg",
+         _model('steering_wheel', DEG)),
+        ('throttle', "Drive", "throttle command", "%",
+         _model('throttle', 100.0)),
+        ('pedal', "Drive", "brake pedal", "%", _model('brake', 100.0)),
+        ('clutch', "Drive", "clutch engagement", "%",
+         _model('clutch', 100.0)),
+        ('rpm', "Drive", "engine speed", "rpm", _model('rpm')),
+        ('gear', "Drive", "gear", "1", _model('gear')),
+        ('steering_torque', "Drive", "steering reaction", "N m",
+         _model('steering_torque')),
+    ]
+    for group, fields in (
+        ("Motion", (
+            ('omega', 'wheel_rate', "wheel rate", "rad/s", 1.0),
+            ('steer', 'wheel_steer', "wheel steer", "deg", DEG),
+        )),
+        ("Tire forces", (
+            ('fx', 'tire_fx', "long. force", "kN", 1e-3),
+            ('fy', 'tire_fy', "lat. force", "kN", 1e-3),
+            ('mz', 'aligning', "aligning torque", "N m", 1.0),
+            ('use', 'utilization', "utilization", "%", 100.0),
+        )),
+        ("Tire slip", (
+            ('slipx', 'slip_x', "long. carcass state", "1", 1.0),
+            ('slipy', 'slip_y', "lat. carcass state", "1", 1.0),
+            ('sx', 'slip_vx', "long. slip speed", "m/s", 1.0),
+            ('sy', 'slip_vy', "lat. slip speed", "m/s", 1.0),
+        )),
+        ("Wheel torques", (
+            ('brake', 'brake_torque', "brake torque", "N m", 1.0),
+            ('drive', 'drive_torque', "drive torque", "N m", 1.0),
+        )),
+    ):
+        for prefix, source, name, unit, scale in fields:
+            for column, wheel in enumerate(WHEELS):
+                rows.append((f'{prefix}_{wheel.lower()}', group,
+                             f"{name} {wheel}", unit,
+                             _model(source, scale, column)))
+    return tuple(rows)
+
+
+#: Optional model channels, in the same format as :data:`CHANNELS`.
+DYNAMIC_CHANNELS = _dynamic_catalog()
+
+THERMAL_CHANNELS = tuple(
+    (f'{key}_{wheel.lower()}', "Tire thermal", f"{label} {wheel}", unit,
+     _model(key, scale, column))
+    for key, label, unit, scale in (
+        ('tread_c', "tread", "deg C", 1.0),
+        ('carcass_c', "carcass", "deg C", 1.0),
+        ('gas_c', "gas", "deg C", 1.0),
+        ('tire_kpa', "tire gauge pressure", "kPa", 1.0),
+        ('tire_wear', "tire wear", "%", 100.0),
+        ('grip_factor', "grip factor", "1", 1.0),
+    )
+    for column, wheel in enumerate(WHEELS)
+)
+OPTIONAL_CHANNELS = DYNAMIC_CHANNELS + THERMAL_CHANNELS
 
 #: The plots a replay starts with: title and channel keys.
 DEFAULT_PLOTS = (
@@ -138,10 +208,10 @@ class _ReplayChannels(dict):
 def replay_channels(out):
     """The channels of the replay result ``out``
     (:meth:`~._session.SuspensionSession.run_log_replay`), ``{key:
-    Channel}`` in the order of :data:`CHANNELS`.  The name of a channel
-    carries its unit."""
+    Channel}`` in catalog order, including available
+    :data:`OPTIONAL_CHANNELS`.  The name of a channel carries its unit."""
     channels = _ReplayChannels(out)
-    for key, group, name, unit, read in CHANNELS:
+    for key, group, name, unit, read in CHANNELS + OPTIONAL_CHANNELS:
         data = read(out)
         if data is None:
             continue

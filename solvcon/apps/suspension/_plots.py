@@ -342,6 +342,23 @@ class ReplayPlot(KCPlot):
         a zoom or a pan here moves them too.  The ordinates stay apart;
         they are different quantities."""
         self._time_peers = [plot for plot in others if plot is not self]
+        self._align_labels()
+
+    def _align_labels(self):
+        # Small changes in tire pressure can need six decimal places.
+        plots = (self, *self._time_peers)
+        width = max(plot.MARGINS[0] for plot in plots)
+        limits = self.limits()
+        if limits is not None:
+            ticks = self._yticker.locate(limits.ymin, limits.ymax)
+            metrics = self.fontMetrics()
+            for text in self._yticker.labels(ticks):
+                width = max(width, metrics.horizontalAdvance(text) + 6)
+        for plot in plots:
+            if plot.MARGINS[0] < width:
+                plot.MARGINS = (width, *plot.MARGINS[1:])
+                plot._revision += 1
+                plot.update()
 
     def follow(self, other):
         """Show the part of the time ``other`` shows: for a plot that
@@ -353,6 +370,7 @@ class ReplayPlot(KCPlot):
 
     def refresh(self):
         super().refresh()
+        self._align_labels()
         limits = self.limits()
         if self._following or limits is None:
             return

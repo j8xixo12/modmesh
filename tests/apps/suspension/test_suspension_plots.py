@@ -16,10 +16,10 @@ from solvcon import testing
 try:
     from solvcon import pilot
     if pilot.enable:
-        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtCore import QPoint, QPointF, QRect, Qt
         from PySide6.QtGui import QWheelEvent
         from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QTabWidget
         from solvcon.apps.suspension import _channelplot, _channels, _plots
 except ImportError:
     pilot = None
@@ -73,6 +73,170 @@ class ChannelPlotTC(unittest.TestCase):
         self.assertFalse(panel.boxes['roll_rate_log'].isEnabled())
         panel.boxes['speed_log'].click()
         self.assertEqual(panel.keys(), ['speed_log'])
+
+    def test_dynamic_picks_survive_an_intervening_legacy_replay(self):
+        panel = _channelplot.ChannelPlot(['fx_rr'])
+        self.addCleanup(panel.deleteLater)
+        time = [0.0, 1.0]
+        wheels = np.ones((2, 4), dtype='float64')
+        legacy = _channels.replay_channels(dict(time=time, heave=time))
+        dynamic = _channels.replay_channels(dict(
+            time=time, heave=time, tire_fx=wheels, tire_fy=wheels,
+            utilization=wheels))
+        panel.show_channels(dynamic)
+        self.assertTrue(panel.boxes['fx_rr'].isChecked())
+        self.assertTrue(panel.boxes['fy_fr'].isEnabled())
+        self.assertFalse(panel.boxes['use_rl'].isEnabled())
+        self.assertEqual([], [key for key in panel.boxes
+                              if key.startswith('omega_')])
+        panel.boxes['fy_fr'].click()
+        self.assertEqual(["long. force RR [kN]", "lat. force FR [kN]"],
+                         panel.plot.labels())
+
+        panel.show_channels(legacy)
+        self.assertNotIn('fx_rr', panel.boxes)
+        self.assertEqual(['fx_rr', 'fy_fr'], panel.keys())
+        self.assertEqual([], panel.plot.labels())
+        panel.show_channels(dynamic)
+        self.assertTrue(panel.boxes['fx_rr'].isChecked())
+        self.assertTrue(panel.boxes['fy_fr'].isChecked())
+
+        panel.show_channels(legacy)
+        panel.boxes['heave'].click()
+        panel.show_channels(dynamic)
+        self.assertEqual(['heave'], panel.keys())
+        self.assertEqual(["heave [mm]"], panel.plot.labels())
+        self.assertFalse(panel.boxes['fx_rr'].isEnabled())
+
+    def test_full_dynamic_menu_fits_a_small_display_and_stays_open(self):
+        panel = _channelplot.ChannelPlot([])
+        self.addCleanup(panel.deleteLater)
+        menu = panel.data.menu()
+        self.addCleanup(menu.close)
+        original_board = menu.actions()[0].defaultWidget()
+        legacy_size = menu.sizeHint()
+        wheels = np.ones((2, 4), dtype='float64')
+        time = [0.0, 1.0]
+        out = dict.fromkeys(
+            ('roll', 'pitch', 'heave', 'roll_rate', 'pitch_rate', 'ax',
+             'ay', 'wheel_angle', 'rack', 'vehicle_speed', 'yaw_rate',
+             'steering_wheel', 'throttle', 'brake', 'clutch', 'gear', 'rpm',
+             'steering_torque'), time)
+        out.update(time=time, log_time=time, roll0=0.0, pitch0=0.0,
+                   measured=dict(roll_rate=time, pitch_rate=time),
+                   logged=dict(speed=time, yaw_rate=time,
+                               steering_wheel=time))
+        out.update(dict.fromkeys(
+            ('travel', 'wheel_rate', 'wheel_steer', 'tire_fx', 'tire_fy',
+             'aligning', 'utilization', 'slip_x', 'slip_y', 'slip_vx',
+             'slip_vy', 'brake_torque', 'drive_torque'), wheels))
+        out['loads'] = 2000.0 * wheels
+        out.update(dict.fromkeys(
+            ('tread_c', 'carcass_c', 'gas_c', 'tire_kpa', 'tire_wear',
+             'grip_factor'), wheels))
+        channels = _channels.replay_channels(out)
+        legacy_keys = {key for key, *_ in _channels.CHANNELS}
+        catalog = _channels.CHANNELS + _channels.OPTIONAL_CHANNELS
+        self.assertEqual({key for key, *_ in catalog}, channels.keys())
+        panel.show_channels(channels)
+        self.assertEqual(channels.keys(), panel.boxes.keys())
+
+        menu.popup(QPoint(0, 0))
+        QApplication.processEvents()
+        self.assertTrue(QRect(0, 0, 800, 480).contains(menu.geometry()))
+        tabs = original_board.findChild(QTabWidget)
+        tab_bar = tabs.tabBar()
+        tab_names = [tabs.tabText(index) for index in range(tabs.count())]
+        self.assertEqual(["Replay", "Motion", "Drive", "Tire forces",
+                          "Tire slip", "Wheel torques", "Tire thermal"],
+                         tab_names)
+
+        def open_tab(name):
+            index = tab_names.index(name)
+            QTest.mouseClick(tab_bar, Qt.LeftButton, Qt.NoModifier,
+                             tab_bar.tabRect(index).center())
+            self.assertEqual(index, tabs.currentIndex())
+            self.assertTrue(menu.isVisible())
+
+        def click_box(key):
+            box = panel.boxes[key]
+            self.assertTrue(box.isVisible())
+            self.assertTrue(box.isEnabled())
+            point = QPoint(8, box.height() // 2)
+            QTest.mouseClick(box, Qt.LeftButton, Qt.NoModifier, point)
+            self.assertTrue(menu.isVisible())
+
+        for name in tab_names:
+            open_tab(name)
+            expected = legacy_keys if name == "Replay" else {
+                key for key, channel in channels.items()
+                if channel.group == name}
+            visible = {key for key, box in panel.boxes.items()
+                       if box.isVisible()}
+            self.assertEqual(expected, visible)
+            for key in visible:
+                with self.subTest(key=key):
+                    box = panel.boxes[key]
+                    self.assertTrue(box.isEnabled())
+                    rect = QRect(box.mapToGlobal(QPoint()), box.size())
+                    self.assertTrue(menu.geometry().contains(rect))
+
+        open_tab("Tire thermal")
+        thermal_units = {
+            'tread_c': "deg C", 'carcass_c': "deg C", 'gas_c': "deg C",
+            'tire_kpa': "kPa", 'tire_wear': "%", 'grip_factor': "1",
+        }
+        self.assertEqual(24, len(_channels.THERMAL_CHANNELS))
+        for prefix, unit in thermal_units.items():
+            for wheel in ('fl', 'fr', 'rl', 'rr'):
+                key = f'{prefix}_{wheel}'
+                with self.subTest(key=key):
+                    self.assertEqual(unit, channels[key].unit)
+                    self.assertIn(f'[{unit}]', panel.boxes[key].text())
+                    click_box(key)
+                    self.assertEqual([key], panel.keys())
+                    click_box(key)
+                    self.assertEqual([], panel.keys())
+
+        open_tab("Tire slip")
+        click_box('sy_rr')
+        self.assertEqual(['sy_rr'], panel.keys())
+        click_box('sy_rr')
+        open_tab("Replay")
+        click_box('load_fl')
+        open_tab("Tire forces")
+        click_box('fy_fr')
+        self.assertFalse(panel.boxes['use_fr'].isEnabled())
+        self.assertEqual(['load_fl', 'fy_fr'], panel.keys())
+        self.assertEqual(["load FL [kN]", "lat. force FR [kN]"],
+                         panel.plot.labels())
+        self.assertEqual((time, [2.0, 2.0]), panel.plot.data("load FL [kN]"))
+        self.assertEqual((time, [0.001, 0.001]),
+                         panel.plot.data("lat. force FR [kN]"))
+        plot = panel.plot
+        for index, color in enumerate((_plots.CURRENT_COLOR,
+                                       _plots.PREVIOUS_COLOR)):
+            self.assertEqual(_plots.display_color(color, plot.palette()),
+                             plot._series_color(plot.model.series(index)))
+        menu.close()
+
+        panel.show_channels({})
+        self.assertEqual(legacy_size, menu.sizeHint())
+        self.assertEqual(len(_channels.CHANNELS), len(panel.boxes))
+
+    def test_catalog_colors_are_direct_and_preserve_wheel_identity(self):
+        colors = _channelplot.COLORS
+        corners = dict(fl=_plots.CURRENT_COLOR, fr=_plots.PREVIOUS_COLOR,
+                       rl=(40, 130, 70), rr=(120, 60, 170))
+        for key, *_ in _channels.CHANNELS + _channels.OPTIONAL_CHANNELS:
+            with self.subTest(key=key):
+                self.assertIn(key, colors)
+                suffix = key.rsplit('_', 1)[-1]
+                if suffix in corners:
+                    self.assertEqual(corners[suffix], colors[key])
+                elif suffix == 'log':
+                    self.assertEqual(colors[key.removesuffix('_log')],
+                                     colors[key])
 
 
 @testing.requires_pilot
@@ -142,8 +306,10 @@ class ReplayPlotTC(unittest.TestCase):
         plot.grab()
         return plot
 
-    def _drag(self, plot, start, end, modifier=Qt.NoModifier):
+    def _drag(self, plot, start, end, modifier=None):
         """Press at the time ``start``, move to ``end``, and release."""
+        if modifier is None:
+            modifier = Qt.NoModifier
         rect = plot._lineplot_rect()
         mapper = plot._mapper(rect)
         low = plot.limits().ymin
