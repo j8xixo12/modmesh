@@ -38,6 +38,7 @@ __all__ = [
     'AXLES',
     'SuspensionSession',
     'alignment',
+    'protect_log',
     'set_alignment',
 ]
 
@@ -62,6 +63,16 @@ HEIGHT_WINDOW = 40.0
 #: The key of the camber and toe rows in an edit path: they are not values
 #: of the corner file but the direction of its ``wheel.spin_axis``.
 ALIGNMENT = '__alignment__'
+
+
+def protect_log():
+    """Protect both Pilot and the fresh interpreter that reads the CSV."""
+    if sys.platform == 'linux':
+        try:
+            from tracklab.tools import private_replay
+        except ImportError as exc:
+            raise RuntimeError("CSV protection unavailable") from exc
+        private_replay.protect()
 
 
 def alignment(corner):
@@ -779,6 +790,10 @@ class SuspensionSession(object):
     DRIVES = (('rear drive', 0.0), ('front drive', 1.0),
               ('all-wheel drive 40 / 60', 0.4))
 
+    def _read_log(self, path):
+        protect_log()
+        return self.engine.racechrono.read_csv(path)
+
     def _track(self, log):
         """The GPS path of a read log for the map (see :meth:`log_track`),
         or None for a log without a GPS position."""
@@ -814,7 +829,7 @@ class SuspensionSession(object):
         """
         self.warnings = []
         try:
-            track = self._track(self.engine.racechrono.read_csv(path))
+            track = self._track(self._read_log(path))
         except Exception as exc:
             self.warnings.append(self._entry(
                 'error', 'vehicle', None, f"the log is not read: {exc}"))
@@ -860,7 +875,7 @@ class SuspensionSession(object):
         rp = self.engine.replay
         self.warnings = []
         try:
-            log = rc.read_csv(path)
+            log = self._read_log(path)
             motion = rc.vehicle_motion(log, tuple(gyro_axes),
                                        tuple(gyro_signs))
             track = self._track(log)

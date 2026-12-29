@@ -23,10 +23,10 @@ import os
 import time
 
 import numpy as np
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog,
-                               QLabel, QMessageBox)
+                               QLabel, QMessageBox, QStyle, QWidget)
 
 from ...pilot import base
 
@@ -36,6 +36,8 @@ from . import _panel
 from . import _results
 from . import _scene
 from . import _session
+from . import _simresult
+from . import _simview
 from . import _timeline
 from . import _view
 from . import _window
@@ -48,6 +50,14 @@ __all__ = [  # noqa: F822
 #: The suffix of the objects of the left corner of each axle in the 3D
 #: view: the link picked in the tree is highlighted there.
 AXLE_SUFFIXES = {'Front axle': '_fl', 'Rear axle': '_rl'}
+
+
+def _log_stat(path):
+    try:
+        return os.stat(path) if path else None
+    except OSError:
+        # The log reader reports missing or inaccessible files.
+        return None
 
 
 class SuspensionApp(base.PilotFeature):
@@ -73,8 +83,15 @@ class SuspensionApp(base.PilotFeature):
         self.tree = None
         self.properties = None
         self.analysis = None
+        self.simulation = None
+        self.tracklab = None
+        self.log_ab = None
+        self._workspace = None
+        self._paused_widgets = []
+        self._paused_actions = []
         self.docks = []
-        self._hidden_docks = []
+        self._dock_widths = {}
+        self._hidden_docks = {}
         #: The model tree item the properties show, ``(group, name)``, and
         #: the 3D name of its link, or None.
         self._picked = None
@@ -146,8 +163,7 @@ class SuspensionApp(base.PilotFeature):
     def populate_menu(self):
         self.add_action(
             "App", text=self.TITLE,
-            tip="The suspension of a full vehicle: the setup and the "
-                "replay of a driving log",
+            tip="Vehicle setup, driving log replay and MX-5 simulation",
             func=self.open, id="app.suspension", weight=20)
 
     def open(self):
@@ -208,9 +224,12 @@ class SuspensionApp(base.PilotFeature):
         handlers = {'vehicle_picked': self.on_vehicle_picked,
                     'vehicle_open': self.on_vehicle_open,
                     'vehicle_import': self.on_vehicle_import,
+                    'simulation_open': self.on_simulation_open,
+                    'simulation_workspace': self.on_simulation_workspace,
                     'vehicle_input_changed': self.on_vehicle_input_changed,
                     'log_open': self.on_log_open,
                     'log_replay': self.on_log_replay,
+                    'log_ab': self.on_log_ab,
                     'steer_ratio': self.on_steer_ratio,
                     'vehicle_body': self.view.set_body_visible,
                     'task_changed': self.on_task_changed,
@@ -240,6 +259,9 @@ class SuspensionApp(base.PilotFeature):
             main.addDockWidget(area, dock)
             self.docks.append(dock)
         self._corner = main.corner(Qt.BottomRightCorner)
+        _, properties, analysis, _ = self.docks
+        properties.installEventFilter(self)
+        analysis.installEventFilter(self)
         track.attach(*_view.detach_widget(self._mgr, track.layout(), 1))
         # Space plays in the analyses and in the 3D view; the arrow keys
         # step a frame in the analyses (they orbit in the 3D view).
@@ -260,14 +282,16 @@ class SuspensionApp(base.PilotFeature):
         self.on_vehicle_picked(self.analysis.vehicle.vehicle.currentData())
 
     def reset_workspace(self):
-        if not self.docks:
+        if not self.docks or self._paused_widgets:
             return
         main = self._mgr.mainWindow
         for dock in main.findChildren(QDockWidget):
-            if dock.windowTitle() in ('Console', 'Terminal') \
-                    and dock.isVisible():
-                if dock not in self._hidden_docks:
-                    self._hidden_docks.append(dock)
+            title = dock.windowTitle()
+            if dock.isVisible() and (title in ('Console', 'Terminal')
+                                     or (title == 'Painter'
+                                         and not dock.isFloating())):
+                area = main.dockWidgetArea(dock)
+                self._hidden_docks[dock] = (area, dock.size())
                 dock.hide()
         tree, properties, analysis, track = self.docks
         for dock, area in ((tree, Qt.LeftDockWidgetArea),
@@ -277,6 +301,7 @@ class SuspensionApp(base.PilotFeature):
             dock.setFloating(False)
             main.addDockWidget(area, dock)
         analysis.show()
+        self._dock_widths.clear()
         self._sync_docks()
         # The analyses take their share of the height, and at least the
         # room of two plots of a replay over their least height, while
@@ -293,15 +318,28 @@ class SuspensionApp(base.PilotFeature):
 
     def _on_closed(self):
         self.anim_timer.stop()
+        if self.tracklab is not None:
+            self.tracklab.shutdown()
+            self.tracklab = None
+        if self.log_ab is not None:
+            self.log_ab.shutdown()
+            self.log_ab = None
+        self._workspace = None
+        self._paused_widgets = []
+        self._paused_actions = []
+        if self.simulation is not None:
+            self.simulation.close()
         self.cancel_vehicle_job()
         if self.analysis is not None and self._inputs_of is not None:
             self._left[self._inputs_of] = (
                 self.analysis.vehicle.input_state(), self._inputs)
         self._inputs_of = None
         for dock in self.docks:
+            dock.removeEventFilter(self)
             self._mgr.mainWindow.removeDockWidget(dock)
             dock.deleteLater()
         self.docks = []
+        self._dock_widths.clear()
         self._shortcuts = []
         if self._corner is not None:
             self._mgr.mainWindow.setCorner(Qt.BottomRightCorner,
@@ -309,12 +347,32 @@ class SuspensionApp(base.PilotFeature):
             self._corner = None
         self.frames = []
         self.active = False
-        for dock in self._hidden_docks:
-            dock.show()
-        self._hidden_docks = []
+        self._restore_docks()
         self.tree = self.properties = self.analysis = None
         self._shown = ()
         self._vehicle_design = None
+
+    def _restore_docks(self):
+        # Qt gives a reopened dock the size of the analysis or properties
+        # that occupied its row or column.
+        main = self._mgr.mainWindow
+        attached = [dock for dock in main.findChildren(QDockWidget)
+                    if dock in self._hidden_docks
+                    and main.dockWidgetArea(dock) != Qt.NoDockWidgetArea]
+        reopened = {main.dockWidgetArea(dock) for dock in attached
+                    if not dock.isHidden() and not dock.isFloating()}
+        for dock in attached:
+            if not dock.isHidden():
+                continue
+            area, size = self._hidden_docks[dock]
+            dock.show()
+            if area in reopened or not self._docked(dock, area):
+                continue
+            if area in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea):
+                main.resizeDocks([dock], [size.height()], Qt.Vertical)
+            elif area in (Qt.LeftDockWidgetArea, Qt.RightDockWidgetArea):
+                main.resizeDocks([dock], [size.width()], Qt.Horizontal)
+        self._hidden_docks.clear()
 
     # The model tree and the properties of the picked item.
 
@@ -563,6 +621,121 @@ class SuspensionApp(base.PilotFeature):
         tab.vehicle.blockSignals(False)
         self.on_vehicle_picked(stem)
 
+    def on_simulation_workspace(self):
+        """Use the same MDI child and preserve the selected vehicle and log."""
+        if (self.view.subwin is None or self.vehicle_job_running()
+                or self._workspace is not None):
+            return
+        container = self.view.subwin.widget()
+        if self.tracklab is None:
+            try:
+                from . import _tracklab
+                self.tracklab = _tracklab.TrackPanel(container)
+            except (ImportError, RuntimeError, ValueError, AttributeError) \
+                    as exc:
+                QMessageBox.warning(self._mgr.mainWindow,
+                                    'MX-5 simulation unavailable', str(exc))
+                return
+            self.tracklab.back.clicked.connect(self._leave_simulation)
+            container.layout().addWidget(self.tracklab)
+        self._enter_workspace(self.tracklab, 'MX-5 simulation')
+
+    def on_log_ab(self, start, length):
+        if (self.analysis is None or self.session is None
+                or self.view.subwin is None):
+            return
+        tab = self.analysis.vehicle
+        if (not tab.log_path or self.vehicle_job_running()
+                or self._workspace is not None):
+            return
+        container = self.view.subwin.widget()
+        if self.log_ab is None:
+            try:
+                from . import _logab
+                self.log_ab = _logab.LogPanel(container)
+            except (ImportError, RuntimeError, ValueError, AttributeError) \
+                    as exc:
+                QMessageBox.warning(self._mgr.mainWindow,
+                                    'MX-5 A/B unavailable', str(exc))
+                return
+            self.log_ab.back.clicked.connect(self._leave_simulation)
+            container.layout().addWidget(self.log_ab)
+        stem = self.session.vehicle_stem
+        result = self.results.get(stem)
+        origin = stamp = None
+        if (self.active and not self.timeline.whole() and result is not None
+                and tab.same_log(result['path'], result.get('log_stat'))
+                and not self.results.stale(stem)):
+            first, last = self.timeline.interval()
+            start, length = result['start'] + first, last - first
+            origin, stamp = 'Replay plot', result.get('log_stat')
+        elif tab.log_lap_stat is not None:
+            origin, stamp = 'Log replay lap', tab.log_lap_stat
+        self._enter_workspace(self.log_ab, 'Log replay / MX-5 A/B')
+        self.log_ab.open_log(tab.log_path, start, length,
+                             origin=origin, stamp=stamp)
+
+    def _enter_workspace(self, panel, title):
+        if self.view.subwin is None or self.analysis is None:
+            return
+        self._workspace = panel
+        container = self.view.subwin.widget()
+        layout = container.layout()
+        self.analysis.vehicle.replay.stop()
+        self.anim_timer.stop()
+        # PySide can keep itemAt() wrappers after the native layout is gone.
+        children = container.findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+        view = [widget for widget in children if layout.indexOf(widget) >= 0]
+        for widget in [*self.docks, *view]:
+            if widget is not panel and not widget.isHidden():
+                self._paused_widgets.append(widget)
+                widget.hide()
+        for action in [*self._shortcuts, *self.view.actions.values()]:
+            if action.isEnabled():
+                self._paused_actions.append(action)
+                action.setEnabled(False)
+        self.view.subwin.setWindowTitle(f'{self.TITLE}: {title}')
+        panel.show()
+        panel.tabs.setFocus()
+
+    def _leave_simulation(self):
+        if (self._workspace is None or self._workspace.busy
+                or self.view.subwin is None or self.analysis is None):
+            return
+        self._workspace.hide()
+        self._workspace = None
+        self.view.subwin.setWindowTitle(self.TITLE)
+        for action in self._paused_actions:
+            action.setEnabled(True)
+        self._paused_actions = []
+        for widget in self._paused_widgets:
+            widget.show()
+        self._paused_widgets = []
+        self.analysis.vehicle.tasks.setFocus()
+
+    def on_simulation_open(self):
+        main = self._mgr.mainWindow
+        path, _ = QFileDialog.getOpenFileName(
+            main, "Open a TrackLab simulation", "", "Telemetry (*.npz)")
+        if not path:
+            return
+        try:
+            result = _simresult.load_local(path)
+        except (ValueError, RuntimeError) as exc:
+            QMessageBox.warning(
+                main, "Cannot open simulation", str(exc))
+            return
+        view = _simview.SimulationWindow(result, os.path.basename(path), main)
+        if self.simulation is not None:
+            self.simulation.close()
+        self.simulation = view
+        view.finished.connect(self._simulation_closed)
+        view.show()
+
+    def _simulation_closed(self, result):
+        self.simulation = None
+
     def on_log_open(self):
         path, _ = QFileDialog.getOpenFileName(
             None, "Open a RaceChrono CSV export", "", "CSV (*.csv)")
@@ -574,9 +747,16 @@ class SuspensionApp(base.PilotFeature):
         replay started before the path is there shows it with its
         result).  The replay of another log stays in sight, marked."""
         tab = self.analysis.vehicle
-        if path == tab.log_path:
+        stamp = _log_stat(path)
+        if tab.same_log(path, stamp) or (not path and not tab.log_path):
             return
-        tab.set_log(path)
+        if path:
+            try:
+                _session.protect_log()
+            except RuntimeError as exc:
+                tab.status.setText(f"Cannot open log: {exc}")
+                return
+        tab.set_log(path, stamp)
         self.on_vehicle_input_changed()
         # The place on the map of the last log goes with it.
         self._show_frame()
@@ -603,12 +783,14 @@ class SuspensionApp(base.PilotFeature):
             return
         tab = self.analysis.vehicle
         inputs = tab.inputs()
+        stamp = _log_stat(path)
 
         def done(outs):
             out = outs[0]
             if not out['completed']:
                 tab.status.setText(f"failed: {out['message']}")
                 return
+            out['log_stat'] = stamp
             self.results.put(stem, out)
             # The inputs that changed while it ran.
             self.results.compare(stem, inputs, tab.inputs())
@@ -634,8 +816,19 @@ class SuspensionApp(base.PilotFeature):
         self._show_stale()
 
     def _show_stale(self):
+        if self.analysis is None or self.session is None:
+            return
         stem = self.session.vehicle_stem
-        self.analysis.vehicle.show_stale(
+        tab = self.analysis.vehicle
+        out = self.results.get(stem)
+        if out is not None:
+            replaced = (tab.log_path
+                        and out['path'] == os.path.abspath(tab.log_path)
+                        and not tab.same_log(out['path'], out.get('log_stat')))
+            current = 'changed' if replaced else 'original'
+            self.results.change(stem, 'log_version', 'CSV version',
+                                'original', current)
+        tab.show_stale(
             self.results.describe(stem) if self.results.stale(stem) else "")
 
     # The result in sight.
@@ -666,22 +859,62 @@ class SuspensionApp(base.PilotFeature):
         self.set_animation(*kept[1:])
         self._show_stale()
 
+    def _fit_properties(self, width):
+        # Qt can keep the right dock's old width after a resize, even when
+        # that puts it on top of the analysis controls.
+        main = self._mgr.mainWindow
+        gap = main.style().pixelMetric(QStyle.PM_DockWidgetSeparatorExtent)
+        required = self.docks[2].minimumSizeHint().width() + gap + width
+        area = (Qt.RightDockWidgetArea if main.width() >= required
+                else Qt.BottomDockWidgetArea)
+        if main.corner(Qt.BottomRightCorner) != area:
+            main.setCorner(Qt.BottomRightCorner, area)
+
+    def _docked(self, dock, area):
+        return (not dock.isFloating()
+                and self._mgr.mainWindow.dockWidgetArea(dock) == area)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show,
+                            QEvent.LayoutRequest):
+            _, properties, analysis, _ = self.docks
+            if (properties.isVisible() and analysis.isVisible()
+                    and self._docked(properties, Qt.RightDockWidgetArea)
+                    and self._docked(analysis, Qt.BottomDockWidgetArea)):
+                self._fit_properties(properties.width())
+        return super().eventFilter(obj, event)
+
     def _sync_docks(self):
         main = self._mgr.mainWindow
-        tree, properties, _, track = self.docks
+        tree, properties, analysis, track = self.docks
+        setup = ((tree, Qt.LeftDockWidgetArea, self.TREE_WIDTH),
+                 (properties, Qt.RightDockWidgetArea, self.SIDE_WIDTH))
+        log = ((track, Qt.RightDockWidgetArea, self.MAP_WIDTH),)
         page = self.analysis.vehicle.tasks.currentIndex()
         replay = page == _window.REPLAY_PAGE
-        main.setCorner(Qt.BottomRightCorner, Qt.BottomDockWidgetArea
-                       if replay else Qt.RightDockWidgetArea)
-        tree.setVisible(not replay)
-        properties.setVisible(not replay)
-        track.setVisible(replay)
-        sizes = ([self.MAP_WIDTH] if replay else
-                 [self.TREE_WIDTH, self.SIDE_WIDTH])
-        main.resizeDocks(
-            [track] if replay else [tree, properties],
-            [int(min(max(share * main.width(), least), most))
-             for share, least, most in sizes], Qt.Horizontal)
+        hidden, shown = (setup, log) if replay else (log, setup)
+
+        # Qt shares a column width between the properties and the map.
+        for dock, area, _ in hidden:
+            if dock.isVisible() and self._docked(dock, area):
+                self._dock_widths[dock] = dock.width()
+            dock.hide()
+        docks, widths = [], []
+        for dock, area, (share, least, most) in shown:
+            if self._docked(dock, area):
+                default = int(min(max(share * main.width(), least), most))
+                width = self._dock_widths.get(dock, default)
+                if self._docked(analysis, Qt.BottomDockWidgetArea):
+                    if dock is properties:
+                        self._fit_properties(width)
+                    elif dock is track:
+                        main.setCorner(Qt.BottomRightCorner,
+                                       Qt.BottomDockWidgetArea)
+                docks.append(dock)
+                widths.append(width)
+            dock.show()
+        if docks:
+            main.resizeDocks(docks, widths, Qt.Horizontal)
 
     def on_task_changed(self, page):
         """Another task page: the 3D view and the timeline show the result

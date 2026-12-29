@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QWidget)
 
 from ...pilot import visual
+from ...pilot.panel import ElidedLabel
 
 from . import _channelplot
 from . import _channels
@@ -86,7 +87,7 @@ def _clear_grid(grid):
         widget = item.widget()
         if widget is not None:
             widget.hide()
-            widget.setParent(None)
+            # Keep the Qt owner until deletion, even if the dock closes first.
             widget.deleteLater()
 
 
@@ -117,9 +118,6 @@ def framed(widget):
     return frame
 
 
-#: The name of the log file takes this width (pixels) at most; a longer
-#: name is shortened in the middle.
-LOG_NAME_WIDTH = 140
 #: The index of the task page that shows the replay result; the setup page
 #: before it shows none.
 REPLAY_PAGE = 1
@@ -425,6 +423,97 @@ class StaleBanner(QFrame):
         self.setVisible(bool(text))
 
 
+class ReplayPlots(QScrollArea):
+    """Linked time plots shared by the driving log and simulation viewers."""
+
+    MAX_PLOTS = 4
+    ADDED_PLOT = ('travel_fl', 'travel_fr', 'travel_rl', 'travel_rr')
+
+    def __init__(self, handlers, *, chosen_title=_channelplot.CHOSEN_TITLE):
+        super().__init__()
+        self._handlers = handlers
+        self._chosen_title = chosen_title
+        self.channels = {}
+        self.panels = []
+        self.time = None
+        self._active = False
+        self._interval = None
+        self.setWidgetResizable(True)
+        self.setFrameShape(QScrollArea.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMinimumHeight(_channelplot.PLOT_HEIGHT_MIN + 32)
+        stack = QWidget()
+        self.setWidget(stack)
+        self._stack = QVBoxLayout(stack)
+        self._stack.setContentsMargins(0, 0, 0, 0)
+        self._stack.setSpacing(2)
+        foot = QWidget()
+        row = QHBoxLayout(foot)
+        row.setContentsMargins(0, 0, 0, 0)
+        label = QLabel("Time [s]")
+        label.setAlignment(Qt.AlignCenter)
+        row.addWidget(label, 1)
+        self.add_plot = QToolButton()
+        self.add_plot.setText("Add plot")
+        self.add_plot.setToolTip("Add a plot; choose its channels under Data.")
+        self.add_plot.clicked.connect(lambda: self.add(self.ADDED_PLOT))
+        self.add_plot.setEnabled(False)
+        row.addWidget(self.add_plot)
+        self._stack.addWidget(foot)
+
+    def add(self, keys, title=None):
+        if len(self.panels) >= self.MAX_PLOTS:
+            return None
+        panel = _channelplot.ChannelPlot(
+            keys, title or self._chosen_title, chosen_title=self._chosen_title)
+        panel.plot.seeked.connect(self._handlers['seek'])
+        panel.plot.selected.connect(
+            lambda start, end: self._handlers['interval']((start, end)))
+        panel.removed.connect(lambda: self.remove(panel))
+        self.panels.append(panel)
+        self._stack.insertWidget(self._stack.count() - 1, panel, 1)
+        panel.show_channels(self.channels)
+        if self.panels[0] is not panel:
+            panel.plot.follow(self.panels[0].plot)
+        panel.plot.selection_enabled = self._active
+        panel.plot.set_cursor(self.time)
+        panel.plot.interval = self._interval
+        self._link()
+        return panel
+
+    def remove(self, panel):
+        if len(self.panels) < 2:
+            return
+        self.panels.remove(panel)
+        self._stack.removeWidget(panel)
+        panel.deleteLater()
+        self._link()
+
+    def _link(self):
+        plots = [panel.plot for panel in self.panels]
+        for panel in self.panels:
+            panel.plot.share_time(plots)
+            panel.remove.setEnabled(len(plots) > 1)
+        self.add_plot.setEnabled(len(plots) < self.MAX_PLOTS)
+
+    def show_channels(self, channels):
+        self.channels = channels
+        for panel in self.panels:
+            panel.show_channels(channels)
+
+    def show_time(self, time, active=True):
+        self.time, self._active = time, active
+        for panel in self.panels:
+            panel.plot.selection_enabled = active
+            panel.plot.set_cursor(time)
+
+    def show_interval(self, interval):
+        self._interval = interval
+        for panel in self.panels:
+            panel.plot.interval = interval
+            panel.plot.update()
+
+
 class VehicleTab(QWidget):
     """The full vehicle of a vehicle file (a bundled one, an opened one, or
     converted Assetto Corsa data): the setup of the vehicle and the replay
@@ -466,6 +555,12 @@ class VehicleTab(QWidget):
             "analysis here, and the model tree edits its data.")
         row.addWidget(self.open_vehicle)
         row.addWidget(self.import_ac)
+        self.open_simulation = _button(
+            "Open simulation...", lambda: handlers['simulation_open']())
+        self.open_simulation.setToolTip(
+            "View a local TrackLab NPZ capture in a separate window. "
+            "The selected vehicle and log stay as they are.")
+        row.addWidget(self.open_simulation)
         #: The data assumptions of the vehicle file (converted data): the
         #: tooltip lists them and a click opens them in
         #: :attr:`notes_dialog`.  It is in the row of the vehicle, as the
@@ -492,6 +587,12 @@ class VehicleTab(QWidget):
         feedback.addWidget(self.status, 1)
         feedback.addWidget(self.status.details)
         feedback.addWidget(self.cancel)
+        self.mx5 = _button('MX-5 simulation',
+                           lambda: handlers['simulation_workspace']())
+        self.mx5.setToolTip(
+            'Simulate the MX-5 research chassis, compare suspensions with '
+            'fixed controls and inspect tire forces and temperatures.')
+        feedback.addWidget(self.mx5)
         layout.addLayout(feedback)
         self.tasks = QTabWidget()
         self.banner = StaleBanner(lambda: self.log_run.click())
@@ -543,7 +644,12 @@ class VehicleTab(QWidget):
         row = QHBoxLayout()
         #: The log file of the replay (None: none chosen).
         self.log_path = None
-        self.log_label = QLabel("Log replay: no log")
+        self.log_stat = None
+        self.log_lap_stat = None
+        self.log_label = ElidedLabel(mode=Qt.TextElideMode.ElideMiddle)
+        self.log_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.log_label.shortest = "Log: ...csv"
+        self.log_label.set_full_text("Log: no log")
         self.log_open = _button("Open log...",
                                 lambda: handlers['log_open']())
         self.log_lap = QComboBox()
@@ -553,13 +659,12 @@ class VehicleTab(QWidget):
         self.log_length = _spin(0.001, 3600.0, 60.0, " s", decimals=3,
                                 step=10.0)
         for spin in (self.log_start, self.log_length):
-            spin.valueChanged.connect(
-                lambda _: self.log_lap.setCurrentIndex(0))
+            spin.valueChanged.connect(self._manual_range)
         self.steer_ratio = _spin(0.0, 40.0, 0.0, "", decimals=2, step=0.5)
         self.steer_ratio.setSpecialValueText("not set")
         self.steer_ratio.setToolTip(
-            "Steering wheel angle / front wheel angle of the vehicle.  The "
-            "replay turns the front wheels by the steering angle of the "
+            "Calculate motion only. MX-5 A/B uses its own calibration. "
+            "The replay turns the front wheels by the steering angle of the "
             "log divided by it.  It is a value of the vehicle file "
             "(Vehicle > vehicle data > steer_ratio in the model tree).")
         self.steer_ratio.valueChanged.connect(
@@ -575,23 +680,22 @@ class VehicleTab(QWidget):
         self.invert_pitch = QCheckBox("invert pitch")
         self.log_run = _button(
             "Calculate motion", lambda: handlers['log_replay'](
-                self.vehicle.currentData(), self.log_path,
-                *(self.log_lap.currentData() or
-                  (self.log_start.value(), self.log_length.value())),
+                self.vehicle.currentData(), self.log_path, *self.log_bounds(),
                 *self.gyro_mount(), self.bias.value() / 100.0,
                 self.drive.currentData(), self.setups(),
                 self.rigid_tire.isChecked()))
         self.log_run.setProperty('primary', True)
         self.log_run.setEnabled(False)
+        self.log_ab = _button(
+            "MX-5 A/B...", lambda: handlers['log_ab'](*self.log_bounds()))
+        self.log_ab.setToolTip(
+            "Compare suspensions on the calibrated Lihpao MX-5. Use this "
+            "time range or Shift+drag a replay plot to select part of it. "
+            "Requires RaceChrono CAN controls. The vehicle above is kept.")
+        self.log_ab.setEnabled(False)
         self.log_options = QToolButton()
         self.log_options.setText("Device options")
         self.log_options.setCheckable(True)
-        self.add_plot = QToolButton()
-        self.add_plot.setText("Add plot")
-        self.add_plot.setToolTip(
-            "One more plot of the replay; choose its data at Data.")
-        self.add_plot.clicked.connect(
-            lambda: self.add_replay_plot(self.ADDED_PLOT))
         for widget in (self.log_label, self.log_open, self.log_lap,
                        QLabel("from"),
                        self.log_start, QLabel("for"), self.log_length,
@@ -599,6 +703,7 @@ class VehicleTab(QWidget):
                        self.log_options):
             row.addWidget(widget)
         row.addStretch(1)
+        row.addWidget(self.log_ab)
         row.addWidget(self.log_run)
         replay.addLayout(row)
         options = QWidget()
@@ -614,7 +719,7 @@ class VehicleTab(QWidget):
         #: Why the replay will not steer the front wheels (hidden: it
         #: will).
         self.steer_note = QLabel(
-            "Set the steering ratio in Log replay to turn the wheels.")
+            "Calculate motion: set the steering ratio to turn the wheels.")
         self.steer_note.setStyleSheet(
             "border-left: 3px solid #d9a400; padding-left: 6px;")
         self.steer_note.hide()
@@ -633,46 +738,18 @@ class VehicleTab(QWidget):
         for box in (self.invert_roll, self.invert_pitch, self.rigid_tire):
             box.toggled.connect(
                 lambda _: handlers['vehicle_input_changed']())
-        #: The plots of the replay, a :class:`~._channelplot.ChannelPlot`
-        #: each: the user picks their data, adds plots, and removes them.
-        self.replay_panels = []
+        self.replay_scroll = ReplayPlots(handlers)
+        self.replay_panels = self.replay_scroll.panels
+        self.add_plot = self.replay_scroll.add_plot
         #: The grip circle of the replay, beside its plots over the
         #: time.
         self.grip_plot = _plots.GripCirclePlot()
         self.grip_plot.setMinimumSize(180, _channelplot.PLOT_HEIGHT_MIN)
         body = QHBoxLayout()
-        stack = QWidget()
-        self._replay_layout = QVBoxLayout(stack)
-        self._replay_layout.setContentsMargins(0, 0, 0, 0)
-        self._replay_layout.setSpacing(2)
-        # Under the plots: the name of their time axis, once, and the
-        # button for one more plot.
-        foot = QWidget()
-        row = QHBoxLayout(foot)
-        row.setContentsMargins(0, 0, 0, 0)
-        label = QLabel("Time [s]")
-        label.setAlignment(Qt.AlignCenter)
-        row.addWidget(label, 1)
-        row.addWidget(self.add_plot)
-        self._replay_layout.addWidget(foot)
-        #: The plots scroll when the page is too low for all of them at
-        #: their least height; the run inputs and the timeline stay in
-        #: sight.
-        self.replay_scroll = scrollable(stack)
-        self.replay_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarAlwaysOff)
-        self.replay_scroll.setMinimumHeight(
-            _channelplot.PLOT_HEIGHT_MIN + 32)
         body.addWidget(self.replay_scroll, 7)
         body.addWidget(framed(self.grip_plot), 3)
         body.addWidget(framed(self.telemetry.wheel_loads), 3)
         replay.addLayout(body, 1)
-        #: The channels of the replay shown (``{}``: none), and its time
-        #: and the part that plays, for a plot added later.
-        self._replay_channels = {}
-        self._replay_time = (None, False)
-        self._replay_interval = None
-        self.add_plot.setEnabled(False)
         #: The 3D map of the path of the log; the app docks it.  The log
         #: whose path it shows, and the start of the replayed part (s of
         #: the log).
@@ -700,7 +777,9 @@ class VehicleTab(QWidget):
         """A background run: Cancel shows, and it is the only way to stop
         the run, so the run button waits."""
         self.cancel.setVisible(on)
+        self.mx5.setEnabled(not on)
         self.log_run.setEnabled(not on and bool(self.log_path))
+        self.log_ab.setEnabled(not on and bool(self.log_path))
 
     #: The mounts of the logging device: label, the device axes along the
     #: vehicle x, y, z, and their signs.
@@ -724,16 +803,27 @@ class VehicleTab(QWidget):
             signs[1] = -signs[1]
         return tuple(axes), tuple(signs)
 
-    def set_log(self, path):
+    def same_log(self, path, stamp):
+        """Check whether a replay still belongs to the selected CSV."""
+        return (self.log_path is not None and stamp is not None
+                and self.log_stat is not None
+                and os.path.abspath(path) == os.path.abspath(self.log_path)
+                and os.path.samestat(stamp, self.log_stat)
+                and stamp.st_ctime_ns == self.log_stat.st_ctime_ns
+                and stamp.st_mtime_ns == self.log_stat.st_mtime_ns
+                and stamp.st_size == self.log_stat.st_size)
+
+    def set_log(self, path, stamp=None):
         """The log file of the replay."""
         self.log_path = path
+        self.log_stat = stamp
         # The name of the file can be long: the label shows as much of
         # it as its width holds, and the tooltip all of it.
         name = os.path.basename(path) if path else "no log"
-        self.log_label.setText("Log: " + self.log_label.fontMetrics(
-            ).elidedText(name, Qt.ElideMiddle, LOG_NAME_WIDTH))
+        self.log_label.set_full_text("Log: " + name)
         self.log_label.setToolTip(path or "")
         self.log_run.setEnabled(bool(path))
+        self.log_ab.setEnabled(bool(path) and self.mx5.isEnabled())
         self.log_lap.clear()
         self.log_lap.hide()
         # The path of another log goes.
@@ -744,10 +834,21 @@ class VehicleTab(QWidget):
     def _select_lap(self):
         bounds = self.log_lap.currentData()
         if bounds is not None:
+            # Reloading the lap menu leaves both time fields in place.
+            self.log_lap_stat = self.log_stat
             for spin, value in zip((self.log_start, self.log_length), bounds):
                 with QSignalBlocker(spin):
                     spin.setValue(value)
             self._handlers['vehicle_input_changed']()
+
+    def _manual_range(self):
+        self.log_lap_stat = None
+        self.log_lap.setCurrentIndex(0)
+
+    def log_bounds(self):
+        """Prefer the full precision of the lap over the rounded controls."""
+        return self.log_lap.currentData() or (self.log_start.value(),
+                                              self.log_length.value())
 
     def show_track(self, out):
         """The GPS path of the chosen log
@@ -770,8 +871,8 @@ class VehicleTab(QWidget):
         """Mark the part of the path the replay ``out`` covers.  The map
         shows the path of the chosen log: a replay of another log marks
         nothing on it."""
-        chosen = os.path.abspath(self.log_path) if self.log_path else None
-        self._replay_on_map = out is not None and out['path'] == chosen
+        self._replay_on_map = (out is not None and self.same_log(
+            out['path'], out.get('log_stat')))
         if not self._replay_on_map:
             self.track_plot.set_replay(None)
             return
@@ -790,10 +891,8 @@ class VehicleTab(QWidget):
         self.steer_ratio.blockSignals(False)
         self.steer_note.setVisible(ratio is None)
 
-    #: The dock has room for this many plots of a replay.
-    REPLAY_PLOTS_MAX = 4
-    #: The data of a plot the user adds, until the user picks other data.
-    ADDED_PLOT = ('travel_fl', 'travel_fr', 'travel_rl', 'travel_rr')
+    REPLAY_PLOTS_MAX = ReplayPlots.MAX_PLOTS
+    ADDED_PLOT = ReplayPlots.ADDED_PLOT
 
     def add_replay_plot(self, keys, title=_channelplot.CHOSEN_TITLE):
         """Add a plot of the replay with the data ``keys``
@@ -802,58 +901,26 @@ class VehicleTab(QWidget):
 
         :return: the :class:`~._channelplot.ChannelPlot`
         """
-        panel = _channelplot.ChannelPlot(keys, title)
-        handlers = self._handlers
-        panel.plot.seeked.connect(lambda time: handlers['seek'](time))
-        panel.plot.selected.connect(
-            lambda start, end: handlers['interval']((start, end)))
-        panel.removed.connect(lambda: self.remove_replay_plot(panel))
-        self.replay_panels.append(panel)
-        # Over the name of the time axis.
-        self._replay_layout.insertWidget(
-            self._replay_layout.count() - 1, panel, 1)
-        panel.show_channels(self._replay_channels)
-        if self.replay_panels[0] is not panel:
-            panel.plot.follow(self.replay_panels[0].plot)
-        time, active = self._replay_time
-        panel.plot.selection_enabled = active
-        panel.plot.set_cursor(time)
-        panel.plot.interval = self._replay_interval
-        self._link_replay_plots()
-        return panel
+        return self.replay_scroll.add(keys, title)
 
     def remove_replay_plot(self, panel):
         """Take the plot ``panel`` of the replay away; the last one
         stays."""
-        if len(self.replay_panels) < 2:
-            return
-        self.replay_panels.remove(panel)
-        self._replay_layout.removeWidget(panel)
-        panel.deleteLater()
-        self._link_replay_plots()
-
-    def _link_replay_plots(self):
-        plots = [panel.plot for panel in self.replay_panels]
-        for panel in self.replay_panels:
-            panel.plot.share_time(plots)
-            panel.remove.setEnabled(len(plots) > 1)
-        self.add_plot.setEnabled(len(plots) < self.REPLAY_PLOTS_MAX)
+        self.replay_scroll.remove(panel)
 
     def show_replay(self, out):
         self.mark_replay(out)
         deg = _channels.DEG
-        self._replay_channels = _channels.replay_channels(out)
-        self.telemetry.wheel_loads.set_scale(self._replay_channels)
-        self.telemetry.show_time(self._replay_time[0], self._replay_channels)
+        channels = _channels.replay_channels(out)
+        self.replay_scroll.show_channels(channels)
+        self.telemetry.wheel_loads.set_scale(channels)
+        self.telemetry.show_time(self.replay_scroll.time, channels)
         if not self.replay_panels:
             for title, keys in _channels.default_plots(out):
                 # A later log may lack the gyro channels of the first.
                 if any(key.endswith('_rate_log') for key in keys):
                     title = "Log replay: body rates"
                 self.add_replay_plot(keys, title)
-        else:
-            for panel in self.replay_panels:
-                panel.show_channels(self._replay_channels)
         self.grip_plot.set_trace(out['time'],
                                  out['ax'] / _channels.GRAVITY,
                                  out['ay'] / _channels.GRAVITY)
@@ -983,9 +1050,7 @@ class VehicleTab(QWidget):
 
     def clear_results(self, note=""):
         """Take every result out of sight: the status and the plots."""
-        self._replay_channels = {}
-        for panel in self.replay_panels:
-            panel.show_channels({})
+        self.replay_scroll.show_channels({})
         self.grip_plot.set_trace(None, None, None)
         # The path is the log, not a result: it stays; the replayed part
         # of it goes.
@@ -997,12 +1062,9 @@ class VehicleTab(QWidget):
         """Mark ``time`` (s of the replay) on the replay plots and on the
         map; None marks nothing.  ``active``: the timeline is the one of
         the replay, so the plots move it."""
-        self._replay_time = (time, active)
-        self.telemetry.show_time(time, self._replay_channels)
+        self.replay_scroll.show_time(time, active)
+        self.telemetry.show_time(time, self.replay_scroll.channels)
         self.grip_plot.set_time(time)
-        for panel in self.replay_panels:
-            panel.plot.selection_enabled = active
-            panel.plot.set_cursor(time)
         self.track_plot.set_cursor(
             self.replay_start + time
             if time is not None and self._replay_on_map else None)
@@ -1010,10 +1072,7 @@ class VehicleTab(QWidget):
     def show_interval(self, interval):
         """Mark the part of the replay that plays, ``(start, end)`` in s,
         or None for all of it."""
-        self._replay_interval = interval
-        for panel in self.replay_panels:
-            panel.plot.interval = interval
-            panel.plot.update()
+        self.replay_scroll.show_interval(interval)
         self.replay.full.setEnabled(interval is not None)
 
     def show_stale(self, text):

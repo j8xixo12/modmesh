@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -358,6 +359,22 @@ class LogReplayTC(unittest.TestCase):
 
     DATA = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir,
                         'data', 'multibody', 'racechrono_synthetic')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process protection')
+    def test_log_protection_precedes_gps_and_motion_reads(self):
+        sess = _session.SuspensionSession(ENGINE)
+        reader = getattr(sess.engine, 'racechrono')
+        path = os.path.join(self.DATA, 'session_v3.csv')
+        error = RuntimeError('dump protection unavailable')
+        with mock.patch('tracklab.tools.private_replay.protect',
+                        side_effect=error), \
+                mock.patch.object(reader, 'read_csv') as read:
+            track = sess.log_track(path)
+            motion = sess.run_log_replay('road_car', path)
+            read.assert_not_called()
+        for result in (track, motion):
+            self.assertFalse(result['completed'])
+            self.assertIn(str(error), result['message'])
 
     def test_delayed_can_and_partial_run(self):
         sess = _session.SuspensionSession(ENGINE)

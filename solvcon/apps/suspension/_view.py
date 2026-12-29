@@ -20,6 +20,8 @@ views, a four-view layout, a choice of mouse mapping, a coordinate readout
 of the hardpoint under the cursor, and a distance and angle measure.
 """
 
+import time
+
 import numpy as np
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
@@ -741,23 +743,20 @@ class CornerView(object):
             pane.set_state(state)
             self._watch_camera()
             return
-        self._anim = (pane, start, state, 0.0)
+        self._anim = (pane, start, state, time.monotonic())
         self._anim_timer.start()
 
     def _animate_step(self):
         if self._anim is None:
             self._anim_timer.stop()
             return
-        pane, start, end, elapsed = self._anim
-        elapsed += self._anim_timer.interval()
-        frac = min(1.0, elapsed / float(self.transition_ms))
-        pane.set_state(nav.interpolate(start, end, nav.ease(frac)))
-        if frac >= 1.0:
-            pane.set_state(end)
-            self._anim = None
-            self._anim_timer.stop()
-        else:
-            self._anim = (pane, start, end, elapsed)
+        pane, start, end, started = self._anim
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if elapsed_ms >= self.transition_ms:
+            self.finish_animation()
+            return
+        frac = nav.ease(elapsed_ms / self.transition_ms)
+        pane.set_state(nav.interpolate(start, end, frac))
         self._watch_camera()
 
     def finish_animation(self):

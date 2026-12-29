@@ -10,6 +10,7 @@ their 3D frames on a timeline, and the 3D view navigates.
 The engine is a build option, so these tests skip where it is not built.
 """
 
+import gc
 import json
 import math
 import os
@@ -26,7 +27,9 @@ ENGINE = None
 if pilot.enable:
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
-    from PySide6.QtWidgets import QApplication, QLabel
+    from PySide6.QtWidgets import (
+        QApplication, QDockWidget, QLabel, QWidget, QWidgetItem,
+    )
 
     from solvcon.apps.suspension import _app, _appearance, _engine, _track
 
@@ -94,6 +97,429 @@ class _Fixture(object):
 @testing.requires_live_window
 @unittest.skipUnless(ENGINE, "the multibody engine is not installed")
 class SuspensionAppTC(_Fixture, unittest.TestCase):
+
+    def _dock(self, title, area):
+        main = self.mgr.mainWindow
+        dock = QDockWidget(title)
+        dock.setWidget(QWidget())
+        main.addDockWidget(area, dock)
+        self.addCleanup(dock.deleteLater)
+        self.addCleanup(main.removeDockWidget, dock)
+        return dock
+
+    def test_layout_restores_only_the_docked_painter_it_hid(self):
+        main = self.mgr.mainWindow
+        main.show()
+        shown, hidden, floating = [
+            self._dock("Painter", Qt.RightDockWidgetArea) for _ in range(3)]
+        shown.show()
+        hidden.hide()
+        floating.setFloating(True)
+        floating.show()
+        QApplication.processEvents()
+        feature = self._open()
+        self.assertTrue(shown.isHidden())
+        self.assertTrue(floating.isVisible())
+        feature.reset_workspace()
+        feature.close()
+        self.assertTrue(shown.isVisible())
+        self.assertTrue(hidden.isHidden())
+        self.assertTrue(floating.isVisible())
+
+    def test_close_restores_the_size_of_hidden_docks(self):
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        main.resize(1400, 850)
+        main.show()
+        console = self._dock("Console", Qt.BottomDockWidgetArea)
+        painter = self._dock("Painter", Qt.RightDockWidgetArea)
+        console.show()
+        painter.show()
+        QApplication.processEvents()
+        main.resizeDocks([console], [180], Qt.Vertical)
+        main.resizeDocks([painter], [360], Qt.Horizontal)
+        QApplication.processEvents()
+        before = console.height(), painter.width()
+
+        feature = self._open()
+        self.assertTrue(console.isHidden())
+        self.assertTrue(painter.isHidden())
+        feature.analysis.reset_layout.click()
+        feature.analysis.vehicle.mx5.click()
+        feature.close()
+        QApplication.processEvents()
+        self.assertTrue(console.isVisible())
+        self.assertTrue(painter.isVisible())
+        self.assertEqual(before, (console.height(), painter.width()))
+
+    def test_close_keeps_a_reopened_dock_size(self):
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        height = 210
+        # Allow room for any Painter docks restored above the terminal.
+        main.resize(1400, max(850, main.minimumSizeHint().height() + height))
+        main.show()
+        terminal = self._dock("Terminal", Qt.BottomDockWidgetArea)
+        painter = self._dock("Painter", Qt.RightDockWidgetArea)
+        terminal.show()
+        painter.show()
+        QApplication.processEvents()
+        before = terminal.height()
+        feature = self._open()
+        feature.analysis.vehicle.mx5.click()
+        main.removeDockWidget(painter)
+        terminal.show()
+        main.resizeDocks([terminal], [height], Qt.Vertical)
+        QApplication.processEvents()
+        changed = terminal.height()
+        self.assertEqual(height, changed)
+        self.assertNotEqual(before, changed)
+        feature.close()
+        QApplication.processEvents()
+        self.assertEqual(changed, terminal.height())
+        self.assertTrue(painter.isHidden())
+
+    def test_properties_stay_clear_of_the_analysis_after_resizing(self):
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        main.resize(1600, 800)
+        main.show()
+        feature = self._open()
+        tab = feature.analysis.vehicle
+        _, properties, analysis, track = feature.docks
+
+        def check_setup():
+            for _ in range(3):
+                QApplication.processEvents()
+            self.assertTrue(properties.isVisible())
+            self.assertTrue(analysis.isVisible())
+            self.assertFalse(track.isVisible())
+            self.assertFalse(properties.geometry().intersects(
+                analysis.geometry()))
+            self.assertTrue(tab.mx5.isVisible())
+
+        check_setup()
+        self.assertGreater(properties.geometry().bottom(), analysis.y())
+        tab.mx5.click()
+        main.resize(1000, 650)
+        feature.tracklab.back.click()
+        check_setup()
+        feature.reset_workspace()
+        check_setup()
+        tab.tasks.setCurrentIndex(1)
+        QApplication.processEvents()
+        self.assertTrue(track.isVisible())
+        self.assertFalse(track.geometry().intersects(analysis.geometry()))
+        tab.tasks.setCurrentIndex(0)
+        check_setup()
+
+        main.resize(1600, 800)
+        check_setup()
+        self.assertGreater(properties.geometry().bottom(), analysis.y())
+        main.resize(1000, 650)
+        check_setup()
+
+    def test_setup_and_replay_keep_separate_dock_widths(self):
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        main.resize(1600, 800)
+        main.show()
+        feature = self._open()
+        tab = feature.analysis.vehicle
+        tree, properties, _, track = feature.docks
+
+        def switch(page):
+            tab.tasks.setCurrentIndex(page)
+            QApplication.processEvents()
+
+        defaults = tree.width(), properties.width()
+        main.resizeDocks([tree, properties], [235, 410], Qt.Horizontal)
+        QApplication.processEvents()
+        custom = tree.width(), properties.width()
+        self.assertNotEqual(defaults, custom)
+        switch(1)
+        default_map = track.width()
+        main.resizeDocks([track], [360], Qt.Horizontal)
+        QApplication.processEvents()
+        custom_map = track.width()
+        self.assertNotEqual(default_map, custom_map)
+        self.assertNotEqual(custom[1], custom_map)
+        switch(0)
+        self.assertEqual(custom, (tree.width(), properties.width()))
+        tab.mx5.click()
+        feature.tracklab.back.click()
+        switch(1)
+        self.assertEqual(custom_map, track.width())
+        switch(0)
+        self.assertEqual(custom, (tree.width(), properties.width()))
+
+        feature.analysis.reset_layout.click()
+        QApplication.processEvents()
+        self.assertEqual(defaults, (tree.width(), properties.width()))
+        switch(1)
+        self.assertEqual(default_map, track.width())
+
+    def test_task_changes_respect_moved_and_floating_properties(self):
+        main = self.mgr.mainWindow
+        self.addCleanup(main.resize, main.size())
+        main.resize(1600, 850)
+        main.show()
+        feature = self._open()
+        tab = feature.analysis.vehicle
+        tree, properties, _, _ = feature.docks
+
+        def round_trip():
+            tab.mx5.click()
+            feature.tracklab.back.click()
+            tab.tasks.setCurrentIndex(1)
+            QApplication.processEvents()
+            tab.tasks.setCurrentIndex(0)
+            QApplication.processEvents()
+
+        properties.setFloating(True)
+        properties.resize(390, 345)
+        properties.show()
+        QApplication.processEvents()
+        size = properties.size()
+        round_trip()
+        self.assertTrue(properties.isFloating())
+        self.assertEqual(size, properties.size())
+        properties.setFloating(False)
+        main.addDockWidget(Qt.LeftDockWidgetArea, properties)
+        QApplication.processEvents()
+        width = tree.width()
+        round_trip()
+        self.assertEqual(main.dockWidgetArea(properties),
+                         Qt.LeftDockWidgetArea)
+        self.assertEqual(width, tree.width())
+
+    def _capture(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "turn.npz")
+        samples = 101
+        time = np.arange(samples, dtype='float64') * 0.003
+        corners = np.zeros((samples, 4), dtype='float64')
+        xyz = np.zeros((samples, 3), dtype='float64')
+        pose = xyz.copy()
+        pose[:, 2] = 2.0 * time
+        centers = np.zeros((samples, 4, 3), dtype='float64')
+        centers[:, :, 0] = [1.2, 1.2, -1.1, -1.1]
+        centers[:, :, 1] = [0.75, -0.75, 0.75, -0.75]
+        centers[:, :, 2] = -0.18
+        loads = corners + [2300, 2400, 2500, 2600]
+        loads[:, 0] += 1000.0 * time
+        np.savez(
+            path, time_s=time + 4, steer_rad=time, throttle=time, brake=time,
+            clutch=time, gear=np.ones(samples, dtype='int64'),
+            engine_rpm=3500 + time, speed_m_s=10 + time,
+            steering_torque_nm=time, rack_m=time / 100,
+            yaw_rate_rad_s=2 + 0 * time, rpy_rad=pose, position_m=xyz,
+            acceleration_m_s2=xyz, angular_velocity_rad_s=xyz,
+            centers_m=centers, heading_rad=corners, travel_m=corners,
+            fx_n=corners, fy_n=corners, fz_n=loads, capacity_n=loads,
+            wheel_rate_rad_s=corners, aligning_nm=corners, slip_x=corners,
+            slip_y=corners, slip_vx_m_s=corners, slip_vy_m_s=corners,
+            brake_torque_nm=corners, drive_torque_nm=corners)
+        return path
+
+    def test_open_simulation_preserves_vehicle_and_log(self):
+        feature = self._open(vehicle='road_car')
+        self._replay(feature)
+        tab = feature.analysis.vehicle
+        previous = (tab.log_path, tab.vehicle.currentData(),
+                    tab.replay.slider.value(), feature.timeline.index)
+        old_plot = tab.replay_panels[0].plot
+        old_labels = old_plot.labels()
+        self.assertTrue(old_labels)
+        with mock.patch.object(_app.QFileDialog, 'getOpenFileName',
+                               return_value=(self._capture(), '')), \
+                mock.patch('tracklab.tools.private_replay.protect') as protect:
+            tab.open_simulation.click()
+        protect.assert_called_once_with()
+        view = feature.simulation
+        view.resize(1000, 650)
+        QApplication.processEvents()
+        self.assertTrue(view.isVisible())
+        self.assertEqual((1000, 650), view.size().toTuple())
+        self.assertTrue(view.rect().contains(view.bar.geometry()))
+        self.assertTrue(view.chassis.body_visible.isChecked())
+        self.assertEqual(101, view.timeline.count)
+        self.assertIn("Start 4.000 s", view.bar.label.text())
+        self.assertEqual(73, len(view.plots.channels))
+        self.assertNotIn('speed_log', view.plots.channels)
+        panels = view.plots.panels
+        self.assertEqual(3, len(panels))
+        start = view.chassis.scene.grab().toImage()
+        panels[0].plot.seeked.emit(0.151)
+        self.assertEqual(50, view.bar.slider.value())
+        self.assertNotEqual(start, view.chassis.scene.grab().toImage())
+        self.assertEqual(2450, view.chassis.readouts[0][1].value())
+        self.assertIn("36.5 km/h", view.summary.text())
+        panels[1].plot.selected.emit(0.09, 0.18)
+        view.bar.slider.setValue(99)
+        self.assertEqual(60, view.timeline.index)
+        view.plots.add_plot.click()
+        self.assertEqual(4, len(panels))
+        for panel in panels:
+            self.assertAlmostEqual(0.18, panel.plot.cursor)
+            self.assertEqual(view.timeline.interval(), panel.plot.interval)
+        view.bar.full.click()
+        self.assertTrue(view.timeline.whole())
+        for index in range(view.preset.count()):
+            view.preset.textActivated.emit(view.preset.itemText(index))
+            for panel in panels:
+                self.assertTrue(panel.plot.labels())
+                self.assertAlmostEqual(0.18, panel.plot.cursor)
+                self.assertIsNone(panel.plot.interval)
+        with mock.patch.object(_app._simview.time, 'monotonic',
+                               side_effect=[4.0, 4.1, 4.106, 4.112]):
+            view.bar.play.click()
+            self.assertTrue(view.timer.isActive())
+            view.bar.slider.setValue(12)
+            view.bar.rate.setCurrentIndex(view.bar.rate.findData(2.0))
+            self.assertEqual(14, view.timeline.index)
+            view._tick()
+            self.assertEqual(18, view.timeline.index)
+        view.close()
+        self.assertFalse(view.timer.isActive())
+        self.assertIsNone(feature.simulation)
+        self.assertEqual(previous, (
+            tab.log_path, tab.vehicle.currentData(), tab.replay.slider.value(),
+            feature.timeline.index))
+        self.assertEqual(old_labels, old_plot.labels())
+
+    @mock.patch('tracklab.tools.private_replay.protect')
+    def test_cancel_and_bad_capture_leave_the_simulation_available(
+            self, protect):
+        feature = self._open()
+        button = feature.analysis.vehicle.open_simulation
+        path = self._capture()
+        with mock.patch.object(_app.QFileDialog, 'getOpenFileName',
+                               side_effect=[(path, ''), ('', ''),
+                                            (path + '.missing', '')]), \
+                mock.patch.object(_app.QMessageBox, 'warning') as warning:
+            button.click()
+            view = feature.simulation
+            view.bar.slider.setValue(12)
+            button.click()
+            warning.assert_not_called()
+            button.click()
+            warning.assert_called_once()
+            self.assertEqual(2, protect.call_count)
+            self.assertIs(view, feature.simulation)
+            self.assertEqual(12, view.timeline.index)
+        feature.close()
+        self.assertIsNone(feature.simulation)
+
+    def test_refused_protection_blocks_open_simulation(self):
+        feature = self._open()
+        with mock.patch.object(_app.QFileDialog, 'getOpenFileName',
+                               return_value=('unread.npz', '')), \
+                mock.patch('tracklab.tools.private_replay.protect',
+                           side_effect=RuntimeError('cannot protect')), \
+                mock.patch.object(_app._simresult, 'load') as read, \
+                mock.patch.object(_app.QMessageBox, 'warning') as warning:
+            feature.analysis.vehicle.open_simulation.click()
+            read.assert_not_called()
+            warning.assert_called_once()
+            self.assertIn('cannot protect', warning.call_args.args[-1])
+        self.assertIsNone(feature.simulation)
+
+    def test_mx5_shares_the_window_and_restores_the_paused_log(self):
+        self.mgr.mainWindow.show()
+        feature = self._open(vehicle='road_car')
+        self._replay(feature, length=2.0)
+        tab = feature.analysis.vehicle
+        feature.on_frame(5)
+        child = feature.view.subwin
+        panels = list(tab.replay_panels)
+        docks = [dock.isHidden() for dock in feature.docks]
+        actions = [*feature._shortcuts, *feature.view.actions.values()]
+        enabled = [action.isEnabled() for action in actions]
+        before = (tab.log_path, tab.vehicle.currentData(),
+                  tab.tasks.currentWidget(), tab.replay.slider.value(),
+                  feature.timeline.index)
+        self.assertTrue(tab.mx5.isVisible())
+        tab.replay.play.click()
+        self.assertTrue(feature.anim_timer.isActive())
+        tab.mx5.click()
+        QApplication.processEvents()
+        panel = feature.tracklab
+        self.assertIs(child, feature.view.subwin)
+        self.assertTrue(child.widget().isAncestorOf(panel))
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(panel.tune.isWindow())
+        self.assertFalse(feature.anim_timer.isActive())
+        self.assertFalse(tab.replay.play.isChecked())
+        self.assertTrue(all(dock.isHidden() for dock in feature.docks))
+        self.assertFalse(any(action.isEnabled() for action in actions))
+        panel.models.profile.setCurrentText("Cup")
+        panel.models.thermal.click()
+        panel.back.click()
+        QApplication.processEvents()
+        self.assertTrue(panel.isHidden())
+        self.assertEqual(docks, [dock.isHidden() for dock in feature.docks])
+        self.assertEqual(enabled, [action.isEnabled() for action in actions])
+        self.assertEqual(panels, tab.replay_panels)
+        self.assertEqual(before, (
+            tab.log_path, tab.vehicle.currentData(), tab.tasks.currentWidget(),
+            tab.replay.slider.value(), feature.timeline.index))
+        tab.mx5.click()
+        self.assertIs(feature.tracklab, panel)
+        self.assertEqual('cup', panel.tune.model.profile)
+        self.assertTrue(panel.tune.model.thermal)
+
+    def test_switching_workspaces_leaves_no_layout_item_wrappers(self):
+        def items():
+            gc.collect()
+            return {id(obj) for obj in gc.get_objects()
+                    if isinstance(obj, QWidgetItem)}
+
+        self.mgr.mainWindow.show()
+        feature = self._open()
+        before = items()
+        toolbar = feature.view.toolbar
+        grid = feature.view.panes[0].handle.parentWidget()
+        for _ in range(2):
+            feature.analysis.vehicle.mx5.click()
+            self.assertTrue(toolbar.isHidden())
+            self.assertTrue(grid.isHidden())
+            feature.tracklab.back.click()
+            self.assertFalse(toolbar.isHidden())
+            self.assertFalse(grid.isHidden())
+        feature.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(items() - before)
+
+    def test_close_and_reopen_during_mx5_solves(self):
+        feature = self._open()
+        feature.analysis.vehicle.mx5.click()
+        panel = feature.tracklab
+        panel.tune.method.setCurrentIndex(panel.tune.method.findData("verify"))
+        panel.tune.compare.click()
+        self.assertTrue(panel.busy)
+        self.assertFalse(panel.back.isEnabled())
+        job = panel.tune.job
+        feature.close()
+        self.assertFalse(job.isRunning())
+        self.assertIsNone(feature.tracklab)
+        QApplication.processEvents()
+        feature.open()
+        QApplication.processEvents()
+        feature.analysis.vehicle.mx5.click()
+        other = feature.tracklab
+        self.assertIsNot(panel, other)
+        drive = next(index for index in range(other.tabs.count())
+                     if other.tabs.tabText(index) == 'Drive')
+        other.tabs.setCurrentIndex(drive)
+        other.runs.setCurrentWidget(other.circuit)
+        other.circuit.run_button.click()
+        self.assertTrue(other.busy)
+        thread = other.circuit.session.thread
+        feature.close()
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(feature.tracklab)
 
     def test_only_the_vehicle_analyses_are_there(self):
         from PySide6.QtWidgets import QTabWidget
@@ -346,6 +772,34 @@ class ViewNavigationTC(_Fixture, unittest.TestCase):
                                    self._forward(view.main_state()),
                                    atol=1.e-6)
 
+    def test_delayed_camera_frames_follow_elapsed_time(self):
+        _, view = self._view()
+        view.set_view('front')
+        view.transition_ms = 250
+        with mock.patch.object(_app._view, 'time') as clock:
+            clock.monotonic.return_value = 10.0
+            view.set_view('left')
+            clock.monotonic.return_value = 10.125
+            view._animate_step()
+            np.testing.assert_allclose(self._forward(view.main_state()),
+                                       [-1, -1, 0] / np.sqrt(2.0),
+                                       atol=1.e-6)
+            clock.monotonic.return_value = 10.375
+            view._animate_step()
+        self.assertFalse(view._anim_timer.isActive())
+        np.testing.assert_allclose(self._forward(view.main_state()),
+                                   [0, -1, 0], atol=1.e-6)
+
+    def test_snap_finishes_an_active_transition(self):
+        _, view = self._view()
+        view.transition_ms = 250
+        view.set_view('top')
+        view.transition_ms = 0
+        view._animate_step()
+        self.assertFalse(view._anim_timer.isActive())
+        np.testing.assert_allclose(self._forward(view.main_state()),
+                                   [0, 0, -1], atol=1.e-6)
+
     def _pixel(self, view, name):
         now = view.points[name][1]
         return view.widget.projectPoint(*[float(v) for v in now])[:2]
@@ -464,6 +918,29 @@ class VehicleUITC(_Fixture, unittest.TestCase):
         for axle in ('front', 'rear'):
             for key in ('spring_rate', 'arb_rate'):
                 self.assertIn((axle, key), vehicle.setup_spins)
+
+    def test_switching_vehicles_keeps_old_controls_out_of_top_levels(self):
+        feature = self._open(vehicle='coilover_car')
+        tab = feature.analysis.vehicle
+        grid = tab.setup_grid
+        retired = []
+        destroyed = []
+        for stem in ('road_car', 'coilover_car', 'road_car'):
+            children = grid.parentWidget().findChildren(
+                QWidget, options=Qt.FindDirectChildrenOnly)
+            controls = [widget for widget in children
+                        if grid.indexOf(widget) >= 0]
+            self.assertEqual(len(controls), grid.count())
+            for widget in controls:
+                widget.destroyed.connect(lambda: destroyed.append(1))
+            tab.vehicle.setCurrentIndex(tab.vehicle.findData(stem))
+            self.assertEqual(feature.session.vehicle_stem, stem)
+            retired.extend(controls)
+            self.assertTrue(all(widget.isHidden() for widget in controls))
+            self.assertFalse(any(widget.isWindow() for widget in controls))
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(len(destroyed), len(retired))
+        self.assertIn(('front', 'spring_rate'), tab.setup_spins)
 
     def test_vehicle_frames_play_in_the_3d_view(self):
         feature = self._open(vehicle='coilover_car')
