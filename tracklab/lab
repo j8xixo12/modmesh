@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -eu
+
+cd "$(dirname "$0")/.."
+prefix="${PREFIX:-$HOME/.devenv/flavors/py3.13/usr}"
+if [[ -x "$prefix/bin/python3" ]]; then
+    export PATH="$prefix/bin:$PATH"
+    export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export CMAKE_PREFIX_PATH="$prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+fi
+export PYTHONPATH="$PWD"
+export PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export NPROC="${NPROC:-10}"
+export CMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
+export BUILD_QT="${BUILD_QT:-OFF}"
+if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
+fi
+case "${1:-}" in
+    build) shift; exec make "$@" ;;
+    pilot) shift; exec make run_pilot BUILD_QT=ON BUILD_PATH_EXT=_qt \
+        INSTALL_PUI=OFF "$@" ;;
+    tests) shift; export QT_QPA_PLATFORM=offscreen
+        exec python3 -B -m pytest -q -p no:cacheprovider \
+        tests/test_multibody_stage_history.py tracklab/tests "$@" ;;
+    py) shift; exec python3 -B "$@" ;;
+    view) shift; exec python3 -B -m solvcon.apps.suspension "$@" ;;
+    *) exec python3 -B -m tracklab "$@" ;;
+esac
+
+# vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
