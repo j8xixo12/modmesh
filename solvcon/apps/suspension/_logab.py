@@ -210,7 +210,7 @@ class LogPanel(QWidget):
             return
         self._invalidate()
         self.status.setText(
-            'Running both cars with the same controls. '
+            'Running A and B in parallel with the same controls. '
             '24 RK4 substeps per 3 ms frame.')
         self._start(_Job(self, setup.log, setup.segment,
                          setup.suspension.rates()))

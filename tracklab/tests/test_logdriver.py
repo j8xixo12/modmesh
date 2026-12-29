@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import math
+import threading
 
 import numpy as np
 import pytest
@@ -341,6 +342,64 @@ def test_native_pair_captures_both_holds_and_same_initial_state(tmp_path):
         assert not np.array_equal(a[key], b[key])
     with pytest.raises(InterruptedError):
         calibrated.compare(seg, vehicle.Suspension(), cancel=lambda: True)
+
+
+def test_pair_advances_concurrently_and_reports_completed_frames(
+        tmp_path, monkeypatch):
+    seg = logdriver.select(_log(tmp_path), 0, 0.078)
+    caller = threading.current_thread()
+    ready = threading.Barrier(2, timeout=5)
+    runner = calibrated._TRACK.Runner
+    step = runner.step
+    completed = {}
+    reports = []
+
+    def advance(car, **command):
+        ready.wait()
+        sample = step(car, **command)
+        completed[threading.current_thread()] = sample['time']
+        return sample
+
+    def report(frame, total):
+        assert threading.current_thread() is caller
+        if frame:
+            assert len(completed) == 2
+            for stamp in completed.values():
+                assert stamp == pytest.approx(frame * vehicle.PERIOD)
+        reports.append((frame, total))
+
+    monkeypatch.setattr(runner, 'step', advance)
+    calibrated.compare(seg, vehicle.Suspension(), progress=report)
+    assert reports == [(0, 26), (25, 26), (26, 26)]
+    assert all(t is caller or not t.is_alive() for t in completed)
+
+
+@pytest.mark.parametrize('fail_in_worker', [True, False])
+def test_either_car_failure_stops_the_pair(
+        tmp_path, monkeypatch, fail_in_worker):
+    seg = logdriver.select(_log(tmp_path), 0, 0.06)
+    caller = threading.current_thread()
+    ready = threading.Barrier(2, timeout=5)
+    runner = calibrated._TRACK.Runner
+    step = runner.step
+    started = []
+    reports = []
+
+    def advance(car, **command):
+        thread = threading.current_thread()
+        started.append(thread)
+        ready.wait()
+        if (thread is not caller) == fail_in_worker:
+            raise RuntimeError('step failed')
+        return step(car, **command)
+
+    monkeypatch.setattr(runner, 'step', advance)
+    with pytest.raises(RuntimeError, match='step failed'):
+        calibrated.compare(seg, vehicle.Suspension(),
+                           progress=lambda frame, total: reports.append(frame))
+    assert reports == [0]
+    assert len(started) == 2
+    assert all(t is caller or not t.is_alive() for t in started)
 
 
 def test_equal_rates_and_preroll_preserve_all_publications(tmp_path):

@@ -48,11 +48,13 @@ widths.
    Enter a percentage of A, e.g. `35` for 35% or `175.25` for 175.25%.
    Press Enter to apply each edit. Both cars use the last available command
    every 6 ms, held for two 3 ms frames. The summary reports any
-   shorter tail omitted. Every run advances both cars, even when only B
-   changed. For example, 1.2 s of pre-roll and a 3 s selection require
-   4.2 s of simulation per car. The solve can take much longer than
-   playback. The remaining time estimate includes pre-roll. Use **Cancel**
-   to stop without publishing a partial result.
+   shorter tail omitted. A and B run in parallel and synchronize every
+   3 ms. Progress includes only frames completed by both cars. Each run
+   recomputes both cars, even when only B changed. The speedup depends
+   on available CPU cores. For example, 1.2 s of pre-roll and a 3 s
+   selection require 4.2 s of simulation per car. The solve can take much
+   longer than playback. The remaining time estimate includes pre-roll.
+   Use **Cancel** to stop without publishing a partial result.
 4. In **Compare A/B**, click **Roll / pitch** below the path to overlay
    both cars' body angles at the current cursor. The absolute peaks for A
    and B can occur at different times. `Go to max |B-A|` finds the largest

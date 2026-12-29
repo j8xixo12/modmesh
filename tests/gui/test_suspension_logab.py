@@ -428,7 +428,11 @@ def test_cancel_and_close_during_solve(suspension):
     feature, tab, _ = suspension
     panel = _open(feature, tab)
     panel.setup.run.click()
-    assert panel.busy
+    deadline = time.monotonic() + 30
+    while panel.progress.value() <= 0 and time.monotonic() < deadline:
+        assert panel.busy, panel.status.text()
+        QTest.qWait(10)
+    assert 0 < panel.progress.value() < panel.progress.maximum()
     panel.cancel.click()
     _wait(panel)
     assert 'Cancelled' in panel.status.text()

@@ -1,5 +1,6 @@
 """Frozen Lihpao MX-5 model for open-loop suspension comparisons."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields, replace
 from functools import cache
 import math
@@ -94,7 +95,7 @@ def _check_launch(cars, setup):
 
 
 def compare(segment, rates, *, cancel=None, progress=None):
-    """Drive two new cars in lockstep and keep only the selected interval."""
+    """Advance two cars in parallel, synchronizing every 3 ms of driving."""
     require(getattr(_TRACK, 'CALIBRATED_DRIVE', False),
             'Rebuild the native MX-5 solver for calibrated drive and brakes')
     require(vehicle.PERIOD == 0.003, 'Expected a 3 ms publication clock')
@@ -108,23 +109,26 @@ def compare(segment, rates, *, cancel=None, progress=None):
     count = frames - segment.skip + 1
     records = [Telemetry(count) for _ in cars]
 
+    # Runner.step releases the GIL. The caller drives A and owns both records.
+    a, b = cars
     command = {}
-    for frame in range(frames + 1):
-        if cancel and cancel():
-            raise InterruptedError('Comparison cancelled')
-        if frame:
-            command = segment.controls[(frame - 1) // 2]
-            snapshots = [car.step(**command) for car in cars]
-        for record, sample in zip(records, snapshots, strict=True):
-            check_publication(sample, frame, setup)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for frame in range(frames + 1):
+            if cancel and cancel():
+                raise InterruptedError('Comparison cancelled')
             if frame:
+                command = segment.controls[(frame - 1) // 2]
+                pending = worker.submit(b.step, **command)
+                snapshots = a.step(**command), pending.result()
+            for record, sample in zip(records, snapshots, strict=True):
+                check_publication(sample, frame, setup)
                 for key, value in command.items():
                     require(sample[key] == value,
                             f'{key} differs at frame {frame}')
-            if frame >= segment.skip:
-                record.append(sample)
-        if progress and (frame % 25 == 0 or frame == frames):
-            progress(frame, frames)
+                if frame >= segment.skip:
+                    record.append(sample)
+            if progress and (frame % 25 == 0 or frame == frames):
+                progress(frame, frames)
 
     pair = tuple(record.arrays() for record in records)
     for data in pair:
