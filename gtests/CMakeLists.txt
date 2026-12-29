@@ -89,6 +89,9 @@ add_executable(
     test_nopython_multidim.cpp
     test_nopython_pilot_theme.cpp
     test_nopython_pilot_keymap.cpp
+    test_nopython_track_dry.cpp
+    test_nopython_track_thermal.cpp
+    ${SOLVCON_INCLUDE_DIR}/solvcon/multibody/TireModel.cpp
     ${SOLVCON_DEVICE_TEST_SOURCES}
     ${SOLVCON_INCLUDE_DIR}/solvcon/pilot/theme/theme.cpp
     ${SOLVCON_INCLUDE_DIR}/solvcon/pilot/app/keymap.cpp
