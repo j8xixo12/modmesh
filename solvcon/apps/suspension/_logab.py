@@ -17,7 +17,7 @@ from tracklab.tools import private_replay
 from ...pilot import visual
 from ...pilot.panel import ElidedLabel
 from . import _logcompare, _logsegment, _simresult, _simview, _tirebench
-from . import _window
+from . import _loganalysis, _window, _workspace
 
 
 def _result(data):
@@ -35,12 +35,18 @@ class _Job(QThread):
         self.source = source
         self.segment = segment
         self.rates = rates
+        self.cache = parent.cache
+        self.lap = parent.setup.lap.currentData()
+        self.hit = False
         self.result = None
         self.error = None
 
     def _progress(self, frame, total):
         self.source.check_file()
         self.progress.emit(frame, total)
+
+    def _lookup(self, hit):
+        self.hit = hit
 
     def run(self):
         try:
@@ -49,11 +55,13 @@ class _Job(QThread):
                     self.source, cancel=self.isInterruptionRequested)
                 return
             self.source.check_file()
-            pair = calibrated.compare(
-                self.segment, self.rates, cancel=self.isInterruptionRequested,
-                progress=self._progress)
+            pair = logdriver.compare(
+                self.source, self.segment, self.rates, cache=self.cache,
+                lap=self.lap, cancel=self.isInterruptionRequested,
+                progress=self._progress, report=self._lookup)
             results = tuple(_result(data) for data in pair)
-            gps, measured = logdriver.overlays(self.source, self.segment)
+            gps, measured = logdriver.overlays(
+                self.source, self.segment, inputs=True)
             self.source.check_file()
             self.result = results, gps, measured
         except Exception as exc:
@@ -106,6 +114,7 @@ class LogPanel(QWidget):
         super().__init__(parent)
         self.setStyleSheet(visual.WORKSPACE_STYLE)
         self.job = None
+        self.cache = logdriver.ACache()
         self._closed = False
         self._cancelled = False
         self._request = None
@@ -126,6 +135,11 @@ class LogPanel(QWidget):
         self.progress = QProgressBar()
         self.progress.setFixedWidth(170)
         bar.addWidget(self.back)
+        self.dock_mode = QPushButton('Workspace')
+        self.dock_mode.setCheckable(True)
+        self.dock_mode.setToolTip(
+            'Toggle the dock layout with GPS, G-G and corner analysis.')
+        bar.addWidget(self.dock_mode)
         bar.addWidget(QLabel('<b>MX-5 A/B</b> | Lihpao calibration |'))
         bar.addWidget(self.source, 1)
         for control in (self.progress, self.cancel, self.reload):
@@ -161,6 +175,28 @@ class LogPanel(QWidget):
         self.tabs.addTab(_window.scrollable(tires), 'Tire model && curves')
         self._previous_tab = self.tabs.currentIndex()
         self.tabs.currentChanged.connect(self._switch)
+        self.workspace = _workspace.Workspace(self)
+        layout.addWidget(self.workspace, 1)
+        self.workspace.hide()
+        self.analysis = _loganalysis.AnalysisPanel()
+        self.gg = _loganalysis.GGPanel()
+        self._pages = {
+            'Segment': self.setup, 'Setup': self.setup.suspension,
+            'Results': self.compare, 'Wheels': self.compare.wheel_panel,
+        }
+        self._areas = {}
+        for name in self._pages:
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            self._areas[name] = area
+            self.workspace.add_panel(name, area)
+        for name, panel in [('GPS', self.setup.gps), ('G-G', self.gg),
+                            ('Analysis', self.analysis)]:
+            self.workspace.add_panel(name, _window.scrollable(panel))
+            panel.seek.connect(self.compare.set_index)
+            self.compare.sample_changed.connect(panel.set_index)
+        self.workspace.finish()
+        self.dock_mode.toggled.connect(self._dock)
         self._invalidate()
         self._busy_controls()
         app = QApplication.instance()
@@ -170,6 +206,40 @@ class LogPanel(QWidget):
     @property
     def busy(self):
         return self.job is not None
+
+    def _dock(self, active):
+        self.compare.stop()
+        self.tabs.setVisible(not active)
+        self.compare.wheels_button.setVisible(not active)
+        for button in (self.compare.inspect_a, self.compare.inspect_b):
+            button.setVisible(not active)
+        if active:
+            self.layout().insertWidget(2, self.setup.controls)
+            self.layout().insertWidget(3, self.setup.summary)
+            self.tabs.setCurrentIndex(
+                self.comparison if self.results else 0)
+            self.tabs.widget(0).takeWidget()
+            self.tabs.widget(self.comparison).takeWidget()
+            for name, widget in self._pages.items():
+                self._areas[name].setWidget(widget)
+                widget.show()
+        else:
+            self.setup.layout().insertWidget(0, self.setup.controls)
+            self.setup.layout().insertWidget(1, self.setup.summary)
+            for area in self._areas.values():
+                area.takeWidget()
+            self.tabs.widget(0).setWidget(self.setup)
+            self.tabs.widget(self.comparison).setWidget(self.compare)
+            self.setup.setup_column.insertWidget(0, self.setup.suspension)
+            self.setup.suspension.show()
+            self.compare.extras.addWidget(self.compare.wheel_panel)
+            self.compare.wheel_panel.setVisible(
+                self.compare.wheels_button.isChecked())
+        self.setup.controls.show()
+        self.setup.summary.show()
+        self.workspace.setVisible(active)
+        if active:
+            self.workspace.show_panel('Results' if self.results else 'Segment')
 
     def open_log(self, path, start, length, *, origin=None, stamp=None):
         if self.busy or self._closed:
@@ -193,6 +263,7 @@ class LogPanel(QWidget):
         self.source.set_full_text(path.name)
         self.source.setToolTip(str(path))
         self.tabs.setCurrentIndex(0)
+        self.cache = logdriver.ACache()
         self._invalidate()
         self.setup.clear_log()
         try:
@@ -234,6 +305,9 @@ class LogPanel(QWidget):
         self.back.setEnabled(not self.busy)
         self.reload.setEnabled(not self.busy)
         self.setup.setEnabled(not self.busy and self.setup.log is not None)
+        self.setup.controls.setEnabled(self.setup.isEnabled())
+        self.setup.suspension.setEnabled(not self.busy)
+        self.setup.gps.setEnabled(not self.busy)
 
     def _progress(self, frame, total):
         if self.job is not self.sender() or self._closed:
@@ -243,7 +317,9 @@ class LogPanel(QWidget):
         if 0 < frame < total:
             left = self._clock.elapsed() * (total - frame) / frame / 1e3
             minutes, seconds = divmod(round(left), 60)
-            self.progress.setFormat(f'%p%  |  ~{minutes}:{seconds:02} left')
+            elapsed = self._clock.elapsed() // 1000
+            self.progress.setFormat(
+                f'%p% | {elapsed}s | ~{minutes}:{seconds:02} left')
         else:
             self.progress.setFormat('%p%')
 
@@ -290,11 +366,17 @@ class LogPanel(QWidget):
     def _publish(self, job):
         job.source.check_file()
         pair, gps, measured = job.result
+        start = job.segment.start_us
+        self.setup.gps.set_results(*pair, gps, start)
+        for panel in (self.gg, self.analysis):
+            panel.set_results(*pair, measured, start)
         self.compare.set_results(*pair, gps=gps, measured=measured,
                                  start_us=job.segment.start_us)
         self.results = pair
         self.tabs.setTabEnabled(self.comparison, True)
         self.tabs.setCurrentIndex(self.comparison)
+        if self.dock_mode.isChecked():
+            self.workspace.show_panel('Results')
         s = job.segment
         source = ('GPS aligned at selection, using launch bearing.'
                   if gps is not None else 'GPS overlay unavailable.')
@@ -302,12 +384,19 @@ class LogPanel(QWidget):
             f'{s.start_us / 1e6:.6f} s + {s.duration:.3f} s  |  '
             f'Pre-roll {s.preroll:.3f} s  |  B: '
             f'{self.setup.suspension.description()}. '
-            f'Inputs verified every 3 ms. {source}')
+            f'Inputs verified every 3 ms. {source} '
+            f'A cache: {"hit" if job.hit else "miss"}. '
+            f'{self._clock.elapsed() / 1000:.2f} s elapsed.')
 
     def _invalidate(self):
         stale = self.results is not None
         self.results = None
+        self.setup.gps.clear_results()
+        self.gg.clear()
+        self.analysis.clear()
         self.compare.clear()
+        if self.dock_mode.isChecked():
+            self.tabs.setCurrentIndex(0)
         self._clear_wheels()
         self.tabs.setTabEnabled(self.comparison, False)
         if stale:

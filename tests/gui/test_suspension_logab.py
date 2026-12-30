@@ -65,6 +65,55 @@ def _open(feature, tab):
 
 
 @testing.requires_live_window
+def test_workspace_reuses_a_and_keeps_one_cursor(
+        suspension, tmp_path, monkeypatch):
+    from solvcon.config import Config
+    monkeypatch.setattr(Config, 'config_home', lambda: str(tmp_path))
+    feature, tab, _ = suspension
+    panel = _open(feature, tab)
+    panel.dock_mode.click()
+    panel.workspace.reset_layout()
+    page = panel.setup
+    page.run.click()
+    _wait(panel)
+    assert 'A cache: miss' in panel.status.text()
+    a, b = panel.results
+    np.testing.assert_array_equal(a['fy'], b['fy'])
+    assert 'Exit B-A: +0.00 km/h' in page.gps.metrics.text()
+    assert page.run.visibleRegion().contains(page.run.rect().center())
+    for key in ('steering_wheel', 'throttle', 'pedal', 'gear', 'clutch'):
+        assert len(panel.compare._measured[key]) == len(a['time'])
+    panel.workspace.show_panel('Setup')
+    page.suspension.example.click()
+    assert panel.results is None
+    assert not panel.gg.current.text()
+    panel.workspace.show_panel('Segment')
+    page.run.click()
+    _wait(panel)
+    assert 'A cache: hit' in panel.status.text()
+    new_a, new_b = panel.results
+    np.testing.assert_array_equal(a['fy'], new_a['fy'])
+    assert np.any(new_a['fy'] != new_b['fy'])
+    for view in (panel.gg, panel.analysis, page.gps):
+        view.seek.emit(47)
+        assert panel.compare.index == 47
+        assert '0.291000' in panel.gg.current.text()
+        panel.compare.set_index(0)
+    for name in ('Wheels', 'G-G', 'Analysis', 'GPS', 'Results'):
+        panel.workspace.show_panel(name)
+        QApplication.processEvents()
+    panel.dock_mode.click()
+    assert panel.compare.isVisible()
+    panel.dock_mode.click()
+    assert panel.results[0] is new_a
+    page.length.setValue(.24)
+    assert panel.results is None
+    page.run.click()
+    _wait(panel)
+    assert 'A cache: miss' in panel.status.text()
+
+
+@testing.requires_live_window
 def test_log_controls_fit_a_small_window(suspension):
     feature, tab, path = suspension
     main = pilot.RManager.instance.mainWindow
