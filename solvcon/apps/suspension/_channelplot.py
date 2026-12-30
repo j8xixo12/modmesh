@@ -197,6 +197,9 @@ class ChannelPlot(QFrame):
         menu = self.data.menu()
         menu.removeAction(self._board_action)
         menu.addAction(self._board_action)
+        # Qt can cap a tabbed widget action at 640 px and clip its last column.
+        menu.setMinimumWidth(self._tabs.minimumSizeHint().width()
+                             if self._tabs is not None else 0)
 
     def _add_dynamic_tabs(self, rows):
         self._menu_layout.removeWidget(self._legacy_board)
