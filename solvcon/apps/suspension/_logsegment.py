@@ -1,99 +1,95 @@
 # Copyright (c) 2026, solvcon team <contact@solvcon.net>
 # BSD 3-Clause License, see COPYING
 
-"""Pick a RaceChrono interval and edit only the second suspension."""
+"""Pick a RaceChrono interval and preview the shared CAN clock."""
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
-    QTabWidget, QVBoxLayout, QWidget,
+    QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from tracklab import calibrated, logdriver, vehicle
-from tracklab.tools.alignment_fields import AlignmentFields
-from tracklab.tools.rate_field import RateField
+from tracklab import calibrated, logdriver
 
-from . import _plots, _window
+from . import _logmap, _plots, _window
+from ._logsetup import SuspensionRates
 
 
-class SuspensionRates(QGroupBox):
-    changed = Signal()
+class _SelectionPlot(_plots.ReplayPlot):
+    """Plain or Shift drag selects; a click still inspects the log."""
 
-    def __init__(self):
-        super().__init__('B  |  Suspension')
-        layout = QVBoxLayout(self)
-        layout.setSpacing(3)
-        rates = QWidget()
-        grid = QGridLayout(rates)
-        grid.setContentsMargins(4, 3, 4, 3)
-        grid.setVerticalSpacing(3)
-        self.fields = {}
-        self._values = {}
-        for i, header in enumerate(('Rate', 'A', 'B / A', 'B')):
-            grid.addWidget(QLabel(f'<b>{header}</b>'), 0, i)
-        base = vehicle.vehicle_model(calibrated.MODEL.profile)
-        for axle, model in (('front', base.front), ('rear', base.rear)):
-            for key, name, source in (
-                ('spring', 'spring [N/mm]', model.spring_k / 1000),
-                ('damper', 'damper [N s/mm]', model.spring_c / 1000),
-                ('bar', 'bar [N m/rad]', model.arb['k']),
-            ):
-                row = grid.rowCount()
-                label = QLabel(f'{axle.title()} {name}')
-                factor = RateField(f'{axle}_{key}')
-                factor.setToolTip(
-                    'Positive spring rate. Preload keeps the same ride height.'
-                    if key == 'spring' else
-                    'Set to 0% to disable this coefficient.')
-                value = QLabel()
-                for col, control in enumerate(
-                        (label, QLabel(f'{source:.2f}'), factor, value)):
-                    grid.addWidget(control, row, col)
-                self.fields[f'{axle}_{key}'] = factor
-                self._values[factor] = source, value
-                factor.valueChanged.connect(self._update)
-        self.alignment = AlignmentFields(vehicle.Suspension())
-        self.alignment.set_baseline(base)
-        self.alignment.changed.connect(self.changed)
-        self.edits = QTabWidget()
-        self.edits.addTab(rates, 'Rates')
-        self.edits.addTab(self.alignment, 'Alignment')
-        layout.addWidget(self.edits)
-        self.reset = QPushButton('Match A')
-        self.example = QPushButton('Rear bar +25%')
-        self.reset.clicked.connect(lambda: self._preset(100))
-        self.example.clicked.connect(lambda: self._preset(125))
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.reset)
-        buttons.addWidget(self.example)
-        layout.addLayout(buttons)
-        self._update()
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._press = None
+        self._fixed = None
+        self._drag = None
+        self.setToolTip('Drag to select, or drag an end to adjust. '
+                        'Click: inspect. Ctrl+drag: pan. Wheel: zoom.')
 
-    def _preset(self, bar):
-        for key, spin in self.fields.items():
-            with QSignalBlocker(spin):
-                spin.setValue(bar if key == 'rear_bar' else 100)
-        self.alignment.set_suspension(vehicle.Suspension())
-        self._update()
+    def mousePressEvent(self, event):
+        if not self._on_curves(event) \
+                or event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return super().mousePressEvent(event)
+        self._press = event.position()
+        self._fixed = None
+        if (self.interval is not None
+                and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            rect = self._lineplot_rect()
+            mapper = self._mapper(rect)
+            distance, i = min(
+                (abs(mapper(t, self.limits().ymin).x() - self._press.x()), i)
+                for i, t in enumerate(self.interval))
+            if distance <= 6:
+                self._fixed = self.interval[1 - i]
+        event.accept()
 
-    def _update(self):
-        for spin, (base, value) in self._values.items():
-            rate = base * spin.factor()
-            value.setText(f'{rate:.2f}' if 1 <= rate < 1e5
-                          else f'{rate:.4g}')
-        self.changed.emit()
+    def mouseMoveEvent(self, event):
+        if self._press is None:
+            return super().mouseMoveEvent(event)
+        if abs(event.position().x() - self._press.x()) >= 4:
+            self._drag = self._drag_bounds(event.position())
+            self.update()
+        event.accept()
 
-    def rates(self):
-        return vehicle.Suspension(**{key: field.factor()
-                                     for key, field in self.fields.items()},
-                                  **self.alignment.values())
+    def mouseReleaseEvent(self, event):
+        if self._press is None or event.button() != Qt.MouseButton.LeftButton:
+            return super().mouseReleaseEvent(event)
+        if abs(event.position().x() - self._press.x()) < 4:
+            self.seeked.emit(self._to_data(event.position())[0])
+        else:
+            self.selected.emit(*self._drag_bounds(event.position()))
+        self._press = self._fixed = self._drag = None
+        self.update()
+        event.accept()
 
-    def description(self):
-        edits = [f'{key.replace("_", " ")} {field.value():.15g}%'
-                 for key, field in self.fields.items() if field.value() != 100]
-        edits.extend(self.alignment.description())
-        return ', '.join(edits) if edits else 'matches A'
+    def _drag_bounds(self, position):
+        start = (self._to_data(self._press)[0] if self._fixed is None
+                 else self._fixed)
+        end = self._to_data(position)[0]
+        return tuple(sorted((start, end)))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        limits = self.limits()
+        interval = self._drag or self.interval
+        if limits is None or interval is None:
+            return
+        rect = self._lineplot_rect()
+        mapper = self._mapper(rect)
+        painter = QPainter(self)
+        painter.setClipRect(rect)
+        painter.setPen(QPen(self.palette().highlight().color(), 2))
+        painter.setBrush(self.palette().base())
+        ends = [mapper(t, limits.ymin).x() for t in interval]
+        if self._drag is not None:
+            ink = self.palette().highlight().color()
+            ink.setAlpha(55)
+            painter.fillRect(QRectF(ends[0], rect.top(), ends[1] - ends[0],
+                                    rect.height()), ink)
+        for x in ends:
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            painter.drawEllipse(QPointF(x, rect.top() + 7), 4, 4)
 
 
 class SegmentPage(QWidget):
@@ -105,15 +101,21 @@ class SegmentPage(QWidget):
         self.segment = None
         self.bounds = (0.0, 0.0)
         self._shown = (0.0, 0.0)
+        self.gps = _logmap.LogMap()
+        self.gps.selected.connect(self._select_gps)
+        self.gps.inspected.connect(self._inspect)
+        self.gps.shown_time.connect(self._show_result_time)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 5, 8, 5)
         layout.setSpacing(4)
-        controls = QHBoxLayout()
+        self.controls = QWidget()
+        controls = QHBoxLayout(self.controls)
+        controls.setContentsMargins(0, 0, 0, 0)
         self.lap = QComboBox()
         self.lap.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.lap.setToolTip(
-            'Choose a lap, then Shift+drag to shorten the selection. '
+            'Choose a lap to select on GPS. Drag on a CAN plot to select. '
             'Whole log expands the view without changing the selection.')
         self.start = _window._spin(0, 1e5, 0, ' s', decimals=6, step=0.1)
         self.length = _window._spin(0, 3600, 0, ' s', decimals=6)
@@ -128,18 +130,19 @@ class SegmentPage(QWidget):
         self.run.setProperty('primary', True)
         self.run.setEnabled(False)
         controls.addWidget(self.run)
-        layout.addLayout(controls)
+        layout.addWidget(self.controls)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         body = QHBoxLayout()
         charts = QVBoxLayout()
         charts.addWidget(QLabel(
-            '<b>Shift+drag</b> to select up to 60 s. Click to inspect. '
+            '<b>Drag</b> to select up to 60 s; drag either end to adjust. '
+            'Click to inspect. '
             'Scroll to zoom, Ctrl+drag to pan.'))
-        self.hand = _plots.ReplayPlot(
+        self.hand = _SelectionPlot(
             'Handwheel  |  left positive', 'CAN time [s]', 'deg')
-        self.pedals = _plots.ReplayPlot(
+        self.pedals = _SelectionPlot(
             'Accelerator (solid)  /  brake (dashed)', 'CAN time [s]', '%')
         self.plots = (self.hand, self.pedals)
         for plot in self.plots:
@@ -154,7 +157,9 @@ class SegmentPage(QWidget):
         charts.addWidget(self.readout)
         body.addLayout(charts, 1)
         side = QVBoxLayout()
+        self.setup_column = side
         self.suspension = SuspensionRates()
+        self.suspension.changed.connect(self.gps.clear_results)
         self.suspension.changed.connect(self.changed)
         side.addWidget(self.suspension)
         side.addStretch()
@@ -177,6 +182,7 @@ class SegmentPage(QWidget):
 
     def clear_log(self):
         self.log = self.segment = None
+        self.gps.clear_log()
         self._shown = (0.0, 0.0)
         self.setEnabled(False)
         self.run.setEnabled(False)
@@ -191,6 +197,7 @@ class SegmentPage(QWidget):
 
     def set_log(self, log, start, length, origin):
         self.log = log
+        self.gps.clear_results()
         self.bounds = log.bounds(start, length)
         self.restore.setEnabled(origin is not None)
         with QSignalBlocker(self.lap):
@@ -275,29 +282,59 @@ class SegmentPage(QWidget):
             ('Brake', times, data['brake_pos'][selected].copy(),
              _plots.PREVIOUS_COLOR, True)])
         self._shown = times[0], times[-1]
+        self._show_gps()
         self._inspect(self.start.value())
 
+    def _show_gps(self):
+        bounds = self.lap.currentData()
+        choose_lap = (self.lap.count() > 1 and not self.lap.currentIndex()
+                      and (self.lap.count() > 2
+                           or bounds != self.lap.itemData(1)))
+        self.gps.set_lap(self.log, bounds, choose_lap=choose_lap)
+        start = round(self.start.value() * 1e6)
+        end = start + round(self.length.value() * 1e6)
+        preroll = 0 if self.segment is None else self.segment.preroll
+        self.gps.set_selection(start, end, start - round(preroll * 1e6))
+
     def _inspect(self, seconds):
+        self._show_time(seconds, result=False)
+
+    def _show_result_time(self, seconds):
+        self._show_time(seconds, result=True)
+
+    def _show_time(self, seconds, *, result):
         if self.log is None:
             return
         clock, data = self.log.clock, self.log.data
-        seconds = np.clip(seconds, *self._shown)
+        if not result:
+            seconds = np.clip(seconds, *self._shown)
         i = max(0, clock.searchsorted(round(seconds * 1e6), 'right') - 1)
         t = clock[i] / 1e6
         for plot in self.plots:
-            plot.set_cursor(t)
+            plot.set_cursor(seconds if result else t)
         self.readout.setText(
             f"CAN at {t:.6f} s   |   {data['speed'][i] * 3.6:.1f} km/h   |   "
             f"Gear signal {data['gear'][i]:.2f}   |   "
             f"Clutch pedal {data['clutch_pos'][i]:.1f}%")
+        if not result:
+            self.gps.inspect_time(round(seconds * 1e6))
 
-    def _select(self, start, end):
+    def _select(self, start, end, bounds=None):
         if self.log is not None:
-            first, last = self._shown
-            start = round(min(max(start, first), last), 6)
-            end = round(min(max(end, first), last), 6)
+            first, last = self._shown if bounds is None else bounds
+            start, end = np.around(np.clip([start, end], first, last), 6)
+            if (start, round(end - start, 6)) == (
+                    self.start.value(), self.length.value()):
+                return
             self._set_times(start, round(end - start, 6))
-            self._inspect(start)
+            if start < self._shown[0] or end > self._shown[1]:
+                margin = max(0.5, self.length.value() / 5)
+                self._preview(bounds=(start - margin, end + margin))
+            else:
+                self._inspect(start)
+
+    def _select_gps(self, start, end):
+        self._select(start, end, self._lap_bounds())
 
     def _manual(self):
         self._edited()
@@ -317,6 +354,7 @@ class SegmentPage(QWidget):
     def _edited(self):
         if self.log is None:
             return
+        self.gps.clear_results()
         self.changed.emit()
         start, length = self.start.value(), self.length.value()
         first, last = self._lap_bounds()
@@ -332,14 +370,19 @@ class SegmentPage(QWidget):
             segment = logdriver.select(self.log, start, length)
         except (ValueError, OSError, RuntimeError) as exc:
             self.summary.setText(f'Cannot run: {exc}')
+            self._show_gps()
             return
         self.segment = segment
+        self._show_gps()
         self.run.setEnabled(True)
         tail = round((length - segment.duration) * 1e6)
         omitted = f' Last {tail / 1000:g} ms omitted.' if tail else ''
         self.summary.setText(
             f'<b>{segment.duration:.3f} s on the 6 ms grid</b>  |  '
             f'Pre-roll {segment.preroll:.3f} s  |  '
+            f'Estimated {(segment.duration + segment.preroll) * 8.5:.1f} s '
+            f'(historical)  |  '
+            f'{len(segment.controls)} control releases per setup  |  '
             f'Launch {3.6 * segment.speed:.1f} km/h, {segment.rpm:.0f} rpm. '
             f'Oldest control {segment.max_age_us / 1000:g} ms, '
             f'gear {segment.gear_age_us / 1000:g} ms.{omitted}')
