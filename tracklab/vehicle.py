@@ -10,7 +10,7 @@ from solvcon import multibody as mb
 from solvcon.multibody.suspension import car, corner, kc
 from solvcon.multibody.tools.arrays import result_arrays
 
-from .geometry import mass_center, vehicle_model
+from .geometry import _apply_alignment, mass_center, vehicle_model
 
 PERIOD = mb.track.PERIOD
 TIRE_OPTIONS = (
@@ -24,11 +24,23 @@ MODEL_OPTIONS = ("profile", "magic_formula", "stations", "abs_enabled",
                  "length_y", "rolling", "camber", "trail", *TIRE_OPTIONS)
 LAWS = {"brush": "Brush", "mf": "Magic Formula", "dry": "Dry peak",
         "alternate": "Dry cross-slip"}
+ALIGNMENT_LIMITS = {
+    "front_camber": (-4.0, 4.0),
+    "rear_camber": (-4.0, 4.0),
+    "caster": (-3.0, 3.0),
+    "front_toe": (-1.0, 1.0),
+    "rear_toe": (-1.0, 1.0),
+}
 
 
 @dataclass(frozen=True)
 class Suspension:
-    """Axle multipliers relative to the selected research suspension."""
+    """Axle rate multipliers and alignment deltas from the profile baseline.
+
+    Alignment is in degrees: positive camber tips the wheel top outward,
+    positive caster tips the front steering axis top rearward, and positive
+    toe is toe-in per wheel.
+    """
 
     front_spring: float = 1.0
     rear_spring: float = 1.0
@@ -36,9 +48,19 @@ class Suspension:
     rear_damper: float = 1.0
     front_bar: float = 1.0
     rear_bar: float = 1.0
+    front_camber: float = 0.0
+    rear_camber: float = 0.0
+    caster: float = 0.0
+    front_toe: float = 0.0
+    rear_toe: float = 0.0
 
     def __post_init__(self):
         for key, value in asdict(self).items():
+            if key in ALIGNMENT_LIMITS:
+                lo, hi = ALIGNMENT_LIMITS[key]
+                if type(value) not in (float, int) or not lo <= value <= hi:
+                    raise ValueError(f"{key} must be in [{lo}, {hi}] degrees")
+                continue
             try:
                 valid = (type(value) in (float, int) and math.isfinite(value)
                          and (value > 0 if key.endswith("_spring")
@@ -68,6 +90,9 @@ class Suspension:
                     model.spring_c = rate
                 else:
                     model.arb["k"] = rate
+        _apply_alignment(vm.front, camber=self.front_camber,
+                         toe=self.front_toe, caster=self.caster)
+        _apply_alignment(vm.rear, camber=self.rear_camber, toe=self.rear_toe)
 
 
 @dataclass(frozen=True)

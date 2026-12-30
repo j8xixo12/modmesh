@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter
-from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -44,7 +43,7 @@ def _verify_study(path, windows, version, levels):
             and info["frames"] == fixed.FRAMES
             and info["order"] == list(paired.SETTINGS)
             and info["settings"] == {
-                k: asdict(v) for k, v in paired.SETTINGS.items()}
+                k: paired.rate_settings(v) for k, v in paired.SETTINGS.items()}
             and info["launch_fields"] == ["speed", "rpm"]
             and info["setups"] == [paired_study.configuration(windows[0], n)
                                    for n in levels]
@@ -268,7 +267,8 @@ def aggregate(rows, levels):
     return dict(
         windows=len(rows), laps=len(set(groups)), frames=fixed.FRAMES,
         releases=fixed.RELEASES, score_first=paired.SCORE.start,
-        settings={k: asdict(v) for k, v in paired.SETTINGS.items()},
+        settings={k: paired.rate_settings(v)
+                  for k, v in paired.SETTINGS.items()},
         levels=list(levels), limits=validation.LIMIT, checks=checks,
         valid_reference=reference, admitted=admitted, effects=effects,
         primary=dict(metric=_PRIMARY, setting="rear_bar", screen_n=_SCREEN,

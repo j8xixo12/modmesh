@@ -39,12 +39,12 @@ def test_four_corner_kinematics(alignment):
             models[name].spring_free_offset)
         assert sweep["travel_m"] == pytest.approx(
             corner_data["static_travel_m"] + offsets)
-        camber = (-0.8 if front else -1.2) if street else (
-            -2.8 if front else -3.0)
+        camber = (-0.8 if front else -1.2) if street else -2.0
         assert sweep["camber_rad"][static] == pytest.approx(
             math.radians(camber), abs=1e-8)
         assert sweep["camber_rad"][-1] < sweep["camber_rad"][0]
-        toe = 0 if front else math.radians(0.12)
+        toe_in = (0.0, 0.12) if street else (0.02, 0.09)
+        toe = math.radians(toe_in[0 if front else 1])
         assert sweep["toe_rad"][static] == pytest.approx(toe, abs=1e-8)
         assert all(.85 < ratio < .95 for ratio in sweep["spring_motion_ratio"])
         assert min(sweep["kc_wheel_rate_n_per_m"]) > 0
@@ -57,11 +57,13 @@ def test_four_corner_kinematics(alignment):
             sweep["roll_center_height_m"])
         assert (sweep["contact_patch_m"][static][1] > 0) == left
         if front:
-            assert sweep["caster_rad"][static] == pytest.approx(.121143)
+            caster = math.atan2(28, 230) if street else math.radians(8)
+            assert sweep["caster_rad"][static] == pytest.approx(caster)
             assert sweep["kpi_rad"][static] == pytest.approx(.205743, abs=1e-6)
-            assert 0.035 < sweep["trail_m"][static] < 0.040
+            assert sweep["trail_m"][static] == pytest.approx(
+                .036953 if street else .040782, abs=1e-6)
             assert sweep["scrub_m"][static] == pytest.approx(
-                .008412 if street else .018947, abs=1e-6)
+                .008412 if street else .014725, abs=1e-6)
         else:
             assert {"caster_rad", "kpi_rad", "trail_m", "scrub_m"}.isdisjoint(
                 sweep)

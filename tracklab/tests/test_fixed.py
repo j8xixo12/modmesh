@@ -73,13 +73,13 @@ def test_no_truncation_future_fill_or_stale_driver():
 @pytest.mark.parametrize("bad", [-1, math.nan, math.inf, -math.inf, True, "1",
                                  None, 10**1000])
 def test_suspension_cannot_accept_an_invalid_multiplier(bad):
-    for name in asdict(paired.BASE):
+    for name in paired.rate_settings(paired.BASE):
         with pytest.raises(ValueError, match=name):
             Suspension(**{name: bad})
 
 
 def test_suspension_accepts_outside_old_limits_and_zero_coefficients():
-    for name in asdict(paired.BASE):
+    for name in paired.rate_settings(paired.BASE):
         for factor in (0.25, 2.0):
             assert getattr(Suspension(**{name: factor}), name) == factor
         if name.endswith("_spring"):
@@ -121,7 +121,7 @@ def test_independent_axle_rates_and_spring_preload_compensation(factor):
     w = fixed.demo()
     original = vehicle_model()
     models, loads = design(original, w.setup())
-    for key in asdict(paired.BASE):
+    for key in paired.rate_settings(paired.BASE):
         tuned = vehicle_model()
         Suspension(**{key: factor}).apply(tuned)
         other, other_loads = design(tuned, w.setup())

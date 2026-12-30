@@ -9,7 +9,7 @@ import numpy as np
 
 from . import vehicle
 from .telemetry import Telemetry
-from .validation import check_publication, require
+from .validation import check_launch_state, check_publication, require
 
 
 HAND_ZERO_DEG = -2.928430466666714
@@ -78,19 +78,22 @@ def launch_rpm(speed, gear):
     return drive['shaft_speed'] * 30 / math.pi
 
 
-def _check_launch(cars, setup):
+def _check_launch(cars, setup, rates):
     a, b = [car.coordinates(include_twist=True).ndarray.copy()
             for car in cars]
-    require(np.array_equal(a, b), 'Different initial mechanical states')
+    aligned = any(getattr(rates, k) for k in vehicle.ALIGNMENT_LIMITS)
+    check_launch_state(a, b, aligned=aligned)
     first, second = (car.snapshot() for car in cars)
-    for key in ('position', 'velocity', 'rpy', 'omega', 'rpm', 'fz',
+    same = () if aligned else ('velocity', 'omega', 'fz', 'rpm')
+    for key in ('position', 'rpy', *same,
                 'travel', 'pressure', 'abs_mode', 'tread_c', 'carcass_c',
                 'gas_c', 'tire_kpa', 'tire_wear', 'grip_factor'):
         require(np.array_equal(first[key], second[key]),
                 f'Different initial {key}')
-    require(abs(first['speed'] - setup.speed) < 1e-10
-            and abs(first['rpm'] - setup.rpm) < 1e-9,
-            'Unexpected launch speed or engine speed')
+    for snapshot in (first, second):
+        require(abs(snapshot['speed'] - setup.speed) < 1e-10
+                and abs(snapshot['rpm'] - setup.rpm) < 1e-9,
+                'Unexpected launch speed or engine speed')
     return first, second
 
 
@@ -104,7 +107,7 @@ def compare(segment, rates, *, cancel=None, progress=None):
     setup = replace(MODEL, speed=segment.speed, rpm=segment.rpm)
     cars = [vehicle.build(setup, suspension=_Chassis(**asdict(r)))
             for r in (vehicle.Suspension(), rates)]
-    snapshots = _check_launch(cars, setup)
+    snapshots = _check_launch(cars, setup, rates)
     frames = 2 * len(segment.controls)
     count = frames - segment.skip + 1
     records = [Telemetry(count) for _ in cars]

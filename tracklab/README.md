@@ -42,7 +42,7 @@ widths.
    CAN speed, rear rolling radius and gearing. The model can use up to
    12 s of earlier commands. The displayed interval retains any separation
    accumulated during that time.
-3. Set B's front or rear springs, dampers or anti-roll bars and click
+3. Set B's **Rates** and **Alignment** and click
    **Run A/B**. For an optional zero-difference check, try **Match A**
    on a short selection.
    Enter a percentage of A, e.g. `35` for 35% or `175.25` for 175.25%.
@@ -69,12 +69,29 @@ widths.
    parameters. The steady one-contact bench leaves both cars unchanged.
    **Back to Log replay** restores the previous workspace.
 
-Both A/B tools take finite percentages with up to two decimal places.
+In both A/B tools, **Alignment** shows design angles in degrees. Edit
+**B - A** to change both sides of an axle symmetrically. Hybrid and Cup
+start with 8 degrees of front caster, -2 degrees of camber on both axles
+and 0.02 front and 0.09 rear toe-in per wheel. Enter -0.50 for front
+camber to give B -2.50 degrees. Street retains its separate alignment.
+Positive camber tips the wheel top outward (front and rear, +/-4 degrees).
+Positive caster moves the top of the front steering axis rearward
+(+/-3 degrees). Positive toe points each wheel inward (front and rear,
++/-1 degree per wheel). Enter up to two decimal places. Presets reset
+all five deltas to zero.
+
+These are model limits, not measured adjustment ranges. The model rotates
+upright attachments around the wheel center and shifts the upper ball joint
+to set caster. Chassis pivots stay fixed. Link lengths, rolling speeds and
+static wheel loads can change. A and B retain the same launch speed, engine
+rpm and driver commands. Older six-rate saves restore with zero deltas.
+
+**Rates** takes finite percentages with up to two decimal places.
 Springs must be positive (minimum entry 0.01%). Zero is valid for linear
 damping and anti-roll bar stiffness. It sets that coefficient to zero and
 keeps the hardware mass. The model recalculates spring preload to keep
-the same initial ride height and wheel loads at launch. Tire properties,
-geometry and travel stops stay fixed. Halving all six rates need not
+the same initial ride height. Rate-only changes preserve initial wheel
+loads, geometry and travel stops. Halving all six rates need not
 double a peak angle or wheel travel. Large changes can reach a travel
 stop, produce unrealistic motion or cause a numerical failure. Check the
 result for each configuration before drawing conclusions.
@@ -140,7 +157,7 @@ returns to the selected vehicle, map, analysis and paused CSV replay.
 4. **Vertical rig** compares a single point with three stations over a
    prescribed bump. It uses the chosen axle's nominal radius, stiffness and
    damping. The independent damper experiment is described below.
-5. In **Drive**, pick A or the current B rates, RK4 step, scalar spin or
+5. In **Drive**, pick A or the current B edits, RK4 step, scalar spin or
    explicit wheel bodies, and Schur or dense solve. **Maneuvers** offers
    19 synthetic cases. Each defines its own road and launch; `lock` turns
    ABS off and `kpc` turns KPC on. **Closed-loop lap** steers around a
@@ -199,6 +216,8 @@ with synthetic files. See **Local RaceChrono controls**.
 ```sh
 tracklab/lab tune
 tracklab/lab tune --front-spring 1.20
+tracklab/lab tune --front-camber -0.50 --rear-camber -0.25 --caster 0.5 \
+    --front-toe -0.05 --rear-toe 0.05
 tracklab/lab tune --profile hybrid --law dry --stations 3 --thermal \
     --effective-radius --rim --cold-kpa 200 --tire-c 25 --verify
 tracklab/lab tune --rear-bar 1.12 --rear-damper 1.05 --verify \

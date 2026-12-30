@@ -103,7 +103,7 @@ class TrackPanel(QWidget):
         layout.setContentsMargins(0, 4, 0, 0)
         row = QHBoxLayout()
         self.suspension = QComboBox()
-        self.suspension.addItems(['A: baseline', 'B: current rates'])
+        self.suspension.addItems(['A: baseline', 'B: current edits'])
         self.step = QComboBox()
         for n in (3, 12, 24):
             self.step.addItem(f'{3 / n:g} ms', n)
@@ -131,8 +131,7 @@ class TrackPanel(QWidget):
             panel.replay.connect(self._inspect_drive)
             panel.busy_changed.connect(self._set_busy)
         self.maneuvers.case.currentIndexChanged.connect(self._case_changed)
-        for spin in self.tune.fields.values():
-            spin.valueChanged.connect(self._rates_changed)
+        self.tune.suspension_changed.connect(self._suspension_changed)
         self.tabs.addTab(_window.scrollable(page), 'Drive')
 
     def _build_replay(self):
@@ -204,7 +203,7 @@ class TrackPanel(QWidget):
         self.bench.reload()
         self.vertical.reload()
 
-    def _rates_changed(self):
+    def _suspension_changed(self):
         if self.suspension.currentIndex() == 1:
             self._drive_changed()
 

@@ -7,10 +7,11 @@ import numpy as np
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
     QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
-    QVBoxLayout, QWidget,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from tracklab import calibrated, logdriver, vehicle
+from tracklab.tools.alignment_fields import AlignmentFields
 from tracklab.tools.rate_field import RateField
 
 from . import _plots, _window
@@ -21,7 +22,11 @@ class SuspensionRates(QGroupBox):
 
     def __init__(self):
         super().__init__('B  |  Suspension')
-        grid = QGridLayout(self)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(3)
+        rates = QWidget()
+        grid = QGridLayout(rates)
+        grid.setContentsMargins(4, 3, 4, 3)
         grid.setVerticalSpacing(3)
         self.fields = {}
         self._values = {}
@@ -48,19 +53,28 @@ class SuspensionRates(QGroupBox):
                 self.fields[f'{axle}_{key}'] = factor
                 self._values[factor] = source, value
                 factor.valueChanged.connect(self._update)
-        row = grid.rowCount()
+        self.alignment = AlignmentFields(vehicle.Suspension())
+        self.alignment.set_baseline(base)
+        self.alignment.changed.connect(self.changed)
+        self.edits = QTabWidget()
+        self.edits.addTab(rates, 'Rates')
+        self.edits.addTab(self.alignment, 'Alignment')
+        layout.addWidget(self.edits)
         self.reset = QPushButton('Match A')
         self.example = QPushButton('Rear bar +25%')
         self.reset.clicked.connect(lambda: self._preset(100))
         self.example.clicked.connect(lambda: self._preset(125))
-        grid.addWidget(self.reset, row, 0, 1, 2)
-        grid.addWidget(self.example, row, 2, 1, 2)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.reset)
+        buttons.addWidget(self.example)
+        layout.addLayout(buttons)
         self._update()
 
     def _preset(self, bar):
         for key, spin in self.fields.items():
             with QSignalBlocker(spin):
                 spin.setValue(bar if key == 'rear_bar' else 100)
+        self.alignment.set_suspension(vehicle.Suspension())
         self._update()
 
     def _update(self):
@@ -72,11 +86,13 @@ class SuspensionRates(QGroupBox):
 
     def rates(self):
         return vehicle.Suspension(**{key: field.factor()
-                                     for key, field in self.fields.items()})
+                                     for key, field in self.fields.items()},
+                                  **self.alignment.values())
 
     def description(self):
         edits = [f'{key.replace("_", " ")} {field.value():.15g}%'
                  for key, field in self.fields.items() if field.value() != 100]
+        edits.extend(self.alignment.description())
         return ', '.join(edits) if edits else 'matches A'
 
 

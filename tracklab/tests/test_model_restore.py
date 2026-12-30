@@ -143,4 +143,30 @@ def test_wrong_model_baseline_rejected_before_replay(saved, monkeypatch):
             paired.pair(window, suspension, baseline=baseline, model=other)
 
 
+def test_legacy_six_rate_save_restores(saved):
+    folder, window, model, suspension, _ = saved
+    path = folder / "pair.json"
+    data = json.loads(path.read_text())
+    for setting in data["factors"].values():
+        for key in ("front_camber", "rear_camber", "caster", "front_toe",
+                    "rear_toe"):
+            del setting[key]
+    path.write_text(json.dumps(data))
+    assert tune_settings.restore(folder, (window,), with_model=True) == (
+        0, suspension, 3, model)
+
+
+def test_alignment_round_trip(saved):
+    folder, window, model, _, _ = saved
+    path = folder / "pair.json"
+    data = json.loads(path.read_text())
+    data["factors"]["B"].update(front_camber=-1.23, rear_toe=0.12)
+    path.write_text(json.dumps(data))
+    _, suspension, _, _ = tune_settings.restore(folder, (window,),
+                                                with_model=True)
+    assert suspension.front_camber == -1.23
+    assert suspension.rear_toe == 0.12
+    tune_settings.check_precision(suspension)
+
+
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

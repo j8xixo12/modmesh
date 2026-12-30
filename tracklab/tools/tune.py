@@ -7,15 +7,15 @@ from pathlib import Path
 
 from tracklab import fixed, paired
 from tracklab.tools import private_replay, tire_args, tune_settings
-from tracklab.vehicle import Setup, Suspension
+from tracklab.vehicle import ALIGNMENT_LIMITS, Setup, Suspension
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="tracklab/lab tune",
         description=__doc__,
-        epilog="No factors: rear bar x1.25. Explicit factors: other rates "
-        "stay at x1.00. The comparison changes only B.")
+        epilog="No settings: rear bar x1.25. Explicit settings: other rates "
+        "stay at x1.00 and alignment deltas at zero. Only B changes.")
     parser.add_argument("--inputs", type=Path,
                         help="private frozen inputs; default: synthetic demo")
     parser.add_argument("--window", type=int, help="1-based index, default 1")
@@ -36,6 +36,12 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("hybrid", "street", "cup"),
                         help="research vehicle profile")
     for name in asdict(paired.BASE):
+        if name in ALIGNMENT_LIMITS:
+            lo, hi = ALIGNMENT_LIMITS[name]
+            parser.add_argument("--" + name.replace("_", "-"), type=float,
+                                metavar="DEGREES",
+                                help=f"delta in degrees [{lo}, {hi}]")
+            continue
         parser.add_argument("--" + name.replace("_", "-"), type=float,
                             metavar="FACTOR",
                             help="positive" if name.endswith("_spring")
@@ -49,7 +55,7 @@ def main(argv=None):
                             or tire_args.specified(args)
                             or args.stations is not None
                             or args.profile is not None):
-            parser.error("--resume already selects window, method, rates "
+            parser.error("--resume already selects window, method, settings "
                          "and model")
         suspension = Suspension(**selected) if selected else paired.REAR_BAR
         model = tire_args.apply(args, Setup())

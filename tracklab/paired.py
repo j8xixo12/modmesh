@@ -7,8 +7,9 @@ import numpy as np
 
 from .fixed import FRAMES, Window, write_json
 from .telemetry import Telemetry
-from .validation import THERMAL_LIMIT, Trace, compare, require, run
-from .vehicle import PERIOD, Setup, Suspension
+from .validation import (THERMAL_LIMIT, Trace, check_launch_state, compare,
+                         require, run)
+from .vehicle import ALIGNMENT_LIMITS, PERIOD, Setup, Suspension
 
 
 BASE = Suspension()
@@ -18,6 +19,12 @@ SETTINGS = {"base": BASE, "rear_bar": REAR_BAR, "front_spring": FRONT_SPRING}
 FORMAT = "tracklab/fixed-pair/v2"
 SCORE = slice(math.ceil(0.5 / PERIOD), None)
 _COMMANDS = ("steer_rad", "throttle", "brake", "gear", "clutch")
+
+
+def rate_settings(suspension):
+    """Return the original six-rate study schema."""
+    return {k: v for k, v in asdict(suspension).items()
+            if k not in ALIGNMENT_LIMITS}
 
 
 @dataclass
@@ -71,7 +78,12 @@ def check_pair(a, b):
             and a.trace.summary["substeps"] == b.trace.summary["substeps"],
             "different driver, model, launch or integration")
     heat = tuple(THERMAL_LIMIT) if a.model.thermal else ()
-    for key in ("state", "fz", "omega", "pressure", "abs_mode", "lifts",
+    aligned = any(getattr(a.suspension, key) != getattr(b.suspension, key)
+                  for key in ALIGNMENT_LIMITS)
+    check_launch_state(a.trace.series["state"][0], b.trace.series["state"][0],
+                       aligned=aligned)
+    same = () if aligned else ("fz", "omega")
+    for key in (*same, "pressure", "abs_mode", "lifts",
                 "landings", "travel", *heat):
         require(np.array_equal(a.trace.series[key][0], b.trace.series[key][0]),
                 f"initial {key} changed")

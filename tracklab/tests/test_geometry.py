@@ -65,8 +65,8 @@ def test_hybrid_topology_and_full_vehicle_build():
     "profile, mass, sprung, camber, rates",
     [
         ("street", 1066.0, 915.0, (-0.8, -1.2), (35000.0, 27000.0)),
-        ("hybrid", 1066.0, 915.0, (-2.8, -3.0), (87563.4, 52538.1)),
-        ("cup", 1122.6, 971.6, (-2.8, -3.0), (87563.4, 52538.1)),
+        ("hybrid", 1066.0, 915.0, (-2.0, -2.0), (87563.4, 52538.1)),
+        ("cup", 1122.6, 971.6, (-2.0, -2.0), (87563.4, 52538.1)),
     ],
 )
 def test_solver_audit(profile, mass, sprung, camber, rates):
@@ -96,8 +96,9 @@ def test_solver_audit(profile, mass, sprung, camber, rates):
     assert abs(front["scrub_m"]) < 0.025
     assert 0 < front["trail_m"] < 0.065
     assert rear["scrub_m"] is None and rear["trail_m"] is None
-    assert front["toe_rad"] == pytest.approx(0, abs=1e-7)
-    assert rear["toe_rad"] == pytest.approx(math.radians(0.12), abs=1e-7)
+    toe = (0.0, 0.12) if profile == "street" else (0.02, 0.09)
+    assert front["toe_rad"] == pytest.approx(math.radians(toe[0]), abs=1e-7)
+    assert rear["toe_rad"] == pytest.approx(math.radians(toe[1]), abs=1e-7)
     for corner, angle, rate in zip((front, rear), camber, rates):
         assert corner["camber_rad"] == pytest.approx(
             math.radians(angle), abs=1e-7)

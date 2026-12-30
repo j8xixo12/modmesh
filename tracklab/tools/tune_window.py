@@ -1,21 +1,21 @@
 """Local suspension controls for the paired telemetry viewer."""
 
-from dataclasses import asdict
 import math
 from pathlib import Path
 import secrets
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from tracklab import paired
 from tracklab.geometry import vehicle_model
 from tracklab.pairview import PairView
 from tracklab.tools import tune_settings
+from tracklab.tools.alignment_fields import AlignmentFields
 from tracklab.tools.driver_plot import DriverPlot
 from tracklab.tools.rate_field import RateField
 from tracklab.vehicle import Setup, Suspension
@@ -176,6 +176,7 @@ class TuningWindow(QWidget):
     model_changed = Signal(object)
     busy_changed = Signal(bool)
     results_available = Signal(bool)
+    suspension_changed = Signal()
 
     def __init__(self, windows, index=0, factors=paired.REAR_BAR, level=3,
                  *, model=Setup(), parent=None, validate_model=None):
@@ -235,10 +236,10 @@ class TuningWindow(QWidget):
         self.caption.setWordWrap(True)
         side.addWidget(self.caption)
         self._rates(side, factors)
+        self._base_rates()
         self.compare = QPushButton("Run comparison")
         self.compare.setObjectName("run")
         self.compare.clicked.connect(self.start)
-        side.addWidget(self.compare)
         self._measures(side)
         self.side_scroll = QScrollArea()
         self.side_scroll.setWidgetResizable(True)
@@ -246,7 +247,11 @@ class TuningWindow(QWidget):
         self.side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.side_scroll.setWidget(self.panel)
         self.side_scroll.setMinimumWidth(360)
-        body.addWidget(self.side_scroll)
+        controls = QVBoxLayout()
+        controls.setSpacing(3)
+        controls.addWidget(self.side_scroll, 1)
+        controls.addWidget(self.compare)
+        body.addLayout(controls)
         self.view = _Comparison()
         self.inputs.toggled.connect(self.view.driver.setVisible)
         self.view.channel.setCurrentText("Rear load R-L (N)")
@@ -307,7 +312,7 @@ class TuningWindow(QWidget):
 
     def _base_rates(self):
         model = vehicle_model(self.model.profile)
-        self.caption.setText(f"A: {self.model.model_label()}\nB: % of A")
+        self.caption.setText(f"A: {self.model.model_label()}\nB: edits to A")
         self.caption.setToolTip("\n".join(
             f"{k}: {v}" for k, v in self.model.model_options().items()))
         self.base = {}
@@ -316,16 +321,18 @@ class TuningWindow(QWidget):
             self.base[axle + "_spring"] = corner.spring_k / 1000, "N/mm"
             self.base[axle + "_damper"] = corner.spring_c / 1000, "N s/mm"
             self.base[axle + "_bar"] = corner.arb["k"], "N m/rad"
+        self.alignment.set_baseline(model)
 
     def _rates(self, side, factors):
         self.preset = QComboBox()
         self.preset.addItems([name for name, _ in _PRESETS] + ["Custom"])
         self.preset.activated.connect(self._preset)
         side.addWidget(self.preset)
-        grid = QGridLayout()
+        rates = QWidget()
+        grid = QGridLayout(rates)
+        grid.setContentsMargins(4, 3, 4, 3)
         grid.setVerticalSpacing(2)
         self.fields = {}
-        self._base_rates()
         for col, axle in enumerate(("front", "rear"), 1):
             grid.addWidget(_label(axle.title()), 0, col, Qt.AlignCenter)
             for i, name in enumerate(("spring", "damper", "bar"), 1):
@@ -334,11 +341,17 @@ class TuningWindow(QWidget):
                 key = f"{axle}_{name}"
                 field = RateField(key, getattr(factors, key))
                 field.setButtonSymbols(RateField.ButtonSymbols.PlusMinus)
-                field.valueChanged.connect(self._changed)
+                field.valueChanged.connect(self._suspension_changed)
                 self.fields[key] = field
                 grid.addWidget(field, i, col)
-        side.addLayout(grid)
-        side.addWidget(_label("Spring > 0%. Damper and bar can be 0%."))
+        grid.addWidget(_label("Rates are % of A. Only springs must be > 0%."),
+                       4, 0, 1, 3)
+        self.alignment = AlignmentFields(factors)
+        self.alignment.changed.connect(self._suspension_changed)
+        self.edits = QTabWidget()
+        self.edits.addTab(rates, "Rates")
+        self.edits.addTab(self.alignment, "Alignment")
+        side.addWidget(self.edits)
 
     def _measures(self, side):
         side.addStretch()
@@ -374,13 +387,28 @@ class TuningWindow(QWidget):
                 self.method.currentData())
 
     def suspension(self):
-        return Suspension(**{k: v.factor() for k, v in self.fields.items()})
+        return Suspension(**{k: v.factor() for k, v in self.fields.items()},
+                          **self.alignment.values())
+
+    def _set_suspension(self, factors):
+        previous = self.suspension()
+        for key, field in self.fields.items():
+            with QSignalBlocker(field):
+                field.setValue(100 * getattr(factors, key))
+        self.alignment.set_suspension(factors)
+        self._changed()
+        if previous != self.suspension():
+            self.suspension_changed.emit()
 
     def _preset(self, index):
-        if index < len(_PRESETS):
-            for name, value in asdict(_PRESETS[index][1]).items():
-                self.fields[name].setValue(100 * value)
+        if 0 <= index < len(_PRESETS):
+            self._set_suspension(_PRESETS[index][1])
+        else:
+            self._changed()
+
+    def _suspension_changed(self):
         self._changed()
+        self.suspension_changed.emit()
 
     def _status(self, message, verdict=""):
         self.status.setProperty("verdict", verdict)
@@ -460,8 +488,8 @@ class TuningWindow(QWidget):
         self.job = _Solve(self, request, cached)
         self.job.finished.connect(self._complete)
         self.job.progress.connect(self._progress)
-        for widget in (self.panel, self.source, self.method, self.restore,
-                       self.save):
+        for widget in (self.panel, self.compare, self.source, self.method,
+                       self.restore, self.save):
             widget.setEnabled(False)
         self.save.hide()
         self.cancel.setEnabled(True)
@@ -494,7 +522,8 @@ class TuningWindow(QWidget):
             return
         self.cancel.hide()
         self.save.show()
-        for widget in (self.panel, self.source, self.method, self.restore):
+        for widget in (self.panel, self.compare, self.source, self.method,
+                       self.restore):
             widget.setEnabled(True)
         if self.stopping:
             self.stopping = False
@@ -540,8 +569,7 @@ class TuningWindow(QWidget):
         self.set_model(model)
         self.source.setCurrentIndex(index)
         self.method.setCurrentIndex(self.method.findData(level))
-        for k, value in asdict(factors).items():
-            self.fields[k].setValue(100 * value)
+        self._set_suspension(factors)
         self.start(reuse=False)
 
     def _save(self):

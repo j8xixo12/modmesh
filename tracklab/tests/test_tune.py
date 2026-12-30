@@ -121,6 +121,36 @@ def test_percent_edits_are_applied_as_a_whole(panel):
         assert getattr(panel.suspension(), key) == 123.4567
 
 
+def test_alignment_signs_profile_and_presets(panel):
+    from PySide6.QtCore import QLocale, Qt
+    from PySide6.QtTest import QTest
+    from tracklab.vehicle import ALIGNMENT_LIMITS, Setup
+
+    editor = panel.alignment
+    panel.edits.setCurrentWidget(editor)
+    assert editor.values() == dict.fromkeys(ALIGNMENT_LIMITS, 0)
+    for key, field in editor.fields.items():
+        assert field.decimals() == 2
+        assert (field.minimum(), field.maximum()) == ALIGNMENT_LIMITS[key]
+    field = editor.fields["front_camber"]
+    field.setLocale(QLocale.c())
+    field.setFocus()
+    field.selectAll()
+    QTest.keyClicks(field, "-0.25")
+    QTest.keyClick(field, Qt.Key.Key_Return)
+    assert panel.suspension().front_camber == -0.25
+    assert panel.preset.currentText() == "Custom"
+    baseline, result = editor._angles["front_camber"]
+    assert (baseline.text(), result.text()) == ("-2.00", "-2.25")
+    panel.set_model(Setup(profile="street"))
+    assert (baseline.text(), result.text()) == ("-0.80", "-1.05")
+    field.setValue(0.30)
+    assert field.text() == "+0.30"
+    panel.preset.activated.emit(1)
+    assert panel.suspension() == paired.FRONT_SPRING
+    assert (baseline.text(), result.text()) == ("-0.80", "-0.80")
+
+
 def test_gui_reuses_only_the_matching_launch_and_marks_pending_edits(panel):
     assert panel._values()[1] == paired.REAR_BAR
     _run(panel)
@@ -157,13 +187,13 @@ def test_failed_solver_does_not_enable_an_export(panel, monkeypatch):
 def test_edit_during_run_cannot_relabel_the_finished_comparison(panel):
     from PySide6.QtWidgets import QApplication
     panel.compare.click()
-    panel.fields["rear_bar"].setValue(115)
+    panel.alignment.fields["rear_toe"].setValue(-0.20)
     assert panel.job.wait(30000)
     QApplication.processEvents()
     assert panel.captures[1].suspension == paired.REAR_BAR
     assert panel.applied[1] == paired.REAR_BAR
     assert not panel.save.isEnabled() and not panel.view.isEnabled()
-    panel.fields["rear_bar"].setValue(125)
+    panel.alignment.fields["rear_toe"].setValue(0)
     assert panel.save.isEnabled() and panel.view.isEnabled()
 
 
@@ -280,6 +310,10 @@ def test_embedded_view_keeps_plots_and_controls_in_view(panel, width, height):
             top_left + QPoint(widget.width() - 1, widget.height() - 1))
     assert panel.view.plot.height() >= 120
     assert panel.view.driver.height() == 120
+    panel.edits.setCurrentWidget(panel.alignment)
+    QApplication.processEvents()
+    run = panel.compare
+    assert run.visibleRegion().contains(run.rect().center())
     QTest.mouseClick(panel.view.driver, Qt.LeftButton,
                      pos=QPoint(panel.view.driver.width() - 1, 25))
     assert panel.view.slider.value() == 1332
@@ -382,14 +416,16 @@ def test_restore_runs_again_and_bad_folder_preserves_edits(
     panel.fields["rear_bar"].setValue(213.01)
     panel.fields["front_damper"].setValue(35)
     panel.fields["front_bar"].setValue(0)
+    panel.alignment.fields["front_camber"].setValue(-0.35)
     assert panel.suspension() == paired.Suspension(
-        rear_bar=2.1301, front_damper=0.35, front_bar=0)
+        rear_bar=2.1301, front_damper=0.35, front_bar=0, front_camber=-0.35)
     _run(panel)
     saved = panel.captures
     folder = tmp_path / "previous"
     paired.save_pair(folder, *saved)
     panel.source.setCurrentIndex(0)
     panel.fields["rear_bar"].setValue(100)
+    panel.alignment.fields["front_camber"].setValue(0.50)
     pending = panel._values()
     monkeypatch.setattr(QFileDialog, "getExistingDirectory",
                         lambda *_: str(tmp_path))
@@ -405,6 +441,7 @@ def test_restore_runs_again_and_bad_folder_preserves_edits(
     QApplication.processEvents()
     assert panel.restore.isEnabled() and panel.save.isEnabled()
     assert panel._values() == (1, saved[1].suspension, 3)
+    assert panel.alignment.fields["front_camber"].value() == -0.35
     for fresh, original in zip(panel.captures, saved, strict=True):
         assert fresh is not original
         np.testing.assert_array_equal(fresh.trace.series["fz"],

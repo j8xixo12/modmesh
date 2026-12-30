@@ -8,6 +8,8 @@ axle centerline; x is forward, y left, z up.
 
 import math
 
+import numpy as np
+
 from solvcon import multibody
 from solvcon.multibody.suspension import car, kc
 
@@ -27,9 +29,10 @@ _PROFILES = {
 }
 
 
-def _front_links():
+def _front_links(cup_suspension):
     lower = (12, 698, 205)
-    upper = (-16, 650, 435)
+    upper_x = lower[0] - (435 - lower[2]) * math.tan(math.radians(8.0))
+    upper = (upper_x if cup_suspension else -16, 650, 435)
     return {
         "lower_front": {"chassis": (166, 363, 235), "upright": lower},
         "lower_rear": {"chassis": (-153, 385, 235), "upright": lower},
@@ -58,9 +61,10 @@ def _rear_links():
 def _corner(front, profile, cup_suspension, cup_tire):
     index = 0 if front else 1
     axle = ("front", "rear")[index]
-    camber = (-2.8, -3.0) if cup_suspension else (-0.8, -1.2)
-    tilt = math.radians(-camber[index])
-    toe = math.radians((0.0, 0.12)[index])
+    camber = -2.0 if cup_suspension else (-0.8, -1.2)[index]
+    tilt = math.radians(-camber)
+    toe_in = (0.02, 0.09) if cup_suspension else (0.0, 0.12)
+    toe = math.radians(toe_in[index])
     rate = (_CUP_MARKINGS[index] * _LBF_PER_IN_TO_N_PER_MM
             if cup_suspension else (35.0, 27.0)[index])
     data = {
@@ -73,7 +77,7 @@ def _corner(front, profile, cup_suspension, cup_tire):
             "spin_axis": (math.cos(tilt) * math.sin(toe),
                           math.cos(tilt) * math.cos(toe), math.sin(tilt)),
         },
-        "links": _front_links() if front else _rear_links(),
+        "links": _front_links(cup_suspension) if front else _rear_links(),
         "upright": {"mass": _UPRIGHT_KG, "inertia": (1.2, 1.7, 1.2)},
         "spring": {
             "chassis": ((24, 535, 659), (-38, 560, 650))[index],
@@ -144,6 +148,54 @@ def vehicle_model(profile="hybrid") -> car.VehicleModel:
             ),
         },
     })
+
+
+def _wheel_frame(camber, toe):
+    """Left wheel frame with forward, outward and up axes as columns."""
+    ct, st = math.cos(toe), math.sin(toe)
+    cc, sc = math.cos(camber), math.sin(camber)
+    return np.array(((ct, st * cc, st * sc),
+                     (-st, ct * cc, ct * sc),
+                     (0.0, -sc, cc)), dtype="float64")
+
+
+def _apply_alignment(model, *, camber, toe, caster=0.0):
+    """Set design alignment on a synthetic left corner before preload.
+
+    Rotate the upright attachments about the wheel center. On the front
+    corner, set caster with a fore/aft shift of the upper ball joint.
+    Chassis and rack pivots stay fixed; the rig derives new link lengths.
+    """
+    if not (camber or toe or caster):
+        return
+
+    joints = model.kingpin_joints()
+    if joints is not None:
+        lower, upper = joints
+        upper_points = [upper, *model.coincident_points(upper)]
+        dx, _, dz = model.hp[upper] - model.hp[lower]
+        target_caster = math.atan2(-dx, dz) + math.radians(caster)
+
+    if camber or toe:
+        sx, sy, sz = model.spin_axis
+        old_camber = math.atan2(-sz, math.hypot(sx, sy))
+        old_toe = math.atan2(sx, sy)
+        target = _wheel_frame(old_camber + math.radians(camber),
+                              old_toe + math.radians(toe))
+        rotation = target @ _wheel_frame(old_camber, old_toe).T
+        center = model.hp["wheel_center"]
+        for name in model.upright_point_names():
+            if name != "wheel_center":
+                point = center + rotation @ (model.hp[name] - center)
+                model.set_hardpoint(name, point)
+        model.spin_axis = target[:, 1].copy()
+
+    if joints is not None:
+        x_lower, _, z_lower = model.hp[lower]
+        _, y_upper, z_upper = model.hp[upper]
+        x_upper = x_lower - (z_upper - z_lower) * math.tan(target_caster)
+        for name in upper_points:
+            model.set_hardpoint(name, (x_upper, y_upper, z_upper))
 
 
 def mass_center(vm) -> tuple:

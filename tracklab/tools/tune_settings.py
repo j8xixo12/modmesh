@@ -11,7 +11,7 @@ import numpy as np
 from tracklab import fixed, paired
 from tracklab.tools import private_replay
 from tracklab.validation import require
-from tracklab.vehicle import TIRE_OPTIONS, Setup, Suspension
+from tracklab.vehicle import ALIGNMENT_LIMITS, TIRE_OPTIONS, Setup, Suspension
 
 
 _FIELDS = ("time_s", "speed_m_s", "engine_rpm", "steer_rad", "throttle",
@@ -72,7 +72,11 @@ def factor_from_percent(percent):
 
 
 def check_precision(factors):
-    for value in asdict(factors).values():
+    for key, value in asdict(factors).items():
+        if key in ALIGNMENT_LIMITS:
+            require(math.isfinite(value) and value == round(value, 2),
+                    "alignment supports up to two decimals per degree")
+            continue
         percent = round(100.0 * value, 2)
         require(math.isfinite(percent)
                 and value == factor_from_percent(percent),
@@ -106,11 +110,13 @@ def restore(directory, windows, *, with_model=False):
         require(data["setup"] == fields and setup.substeps in (3, 24),
                 "incomplete or unsupported setup")
         factors = data["factors"]
-        keys = asdict(paired.BASE).keys()
-        require(set(factors) == {"A", "B"} and all(
-            factors[k].keys() == keys for k in ("A", "B"))
-            and Suspension(**factors["A"]) == paired.BASE,
-            "incomplete settings or changed baseline")
+        keys = set(asdict(paired.BASE))
+        legacy = set(paired.rate_settings(paired.BASE))
+        require(set(factors) == {"A", "B"}
+                and set(factors["B"]) == set(factors["A"])
+                and set(factors["A"]) in (keys, legacy)
+                and Suspension(**factors["A"]) == paired.BASE,
+                "incomplete settings or changed baseline")
         suspension = Suspension(**factors["B"])
         level = setup.substeps
         if data["verification"] is not None:

@@ -89,6 +89,11 @@ def test_log_controls_fit_a_small_window(suspension):
         QApplication.processEvents()
         for button in (page.run, page.suspension.example, panel.reload):
             assert button.visibleRegion().contains(button.rect().center())
+        page.suspension.edits.setCurrentWidget(page.suspension.alignment)
+        QApplication.processEvents()
+        for field in page.suspension.alignment.fields.values():
+            assert field.visibleRegion().contains(field.rect().center())
+        assert page.run.visibleRegion().contains(page.run.rect().center())
         QTest.mouseClick(page.run, Qt.MouseButton.LeftButton)
         _wait(panel)
         assert panel.results is not None, panel.status.text()
@@ -147,7 +152,7 @@ def test_compare_and_inspect_in_same_child(suspension):
     chart.channel.setCurrentIndex(chart.channel.findData('wheel_mean'))
     assert chart.plot.labels() == ['Log', 'A', 'B']
     np.testing.assert_allclose(chart.plot.data('Log')[1], 72)
-    radius = [0.3003585869010808] * 2 + [0.3004117037993763] * 2
+    radius = 0.3 / np.cos(np.deg2rad(2))
     for name, result in (('A', a), ('B', b)):
         np.testing.assert_allclose(chart.plot.data(name)[1],
                                    (result['omega'] * radius).mean(1) * 3.6)
@@ -234,6 +239,58 @@ def test_wide_suspension_edits_reach_the_running_comparison(suspension):
     edits.reset.click()
     assert panel.results is None
     assert all(field.value() == 100 for field in edits.fields.values())
+
+
+@testing.requires_live_window
+def test_log_alignment_reaches_the_running_comparison(suspension):
+    feature, tab, _ = suspension
+    panel = _open(feature, tab)
+    edits = panel.setup.suspension
+    edits.edits.setCurrentWidget(edits.alignment)
+    field = edits.alignment.fields['rear_toe']
+    field.setLocale(QLocale.c())
+    field.setValue(-0.20)
+    assert edits.rates().rear_toe == -0.20
+    assert 'rear toe -0.20 deg' in edits.description()
+    edits.example.click()
+    assert edits.rates().rear_toe == 0
+    assert edits.rates().rear_bar == 1.25
+    field.setValue(-0.20)
+    panel.setup.run.click()
+    _wait(panel)
+    assert panel.results is not None, panel.status.text()
+    assert 'rear toe -0.20 deg' in panel.status.text()
+    a, b = panel.results
+    np.testing.assert_array_equal(a['steer'], b['steer'])
+    assert np.any(a['fy'] != b['fy'])
+    panel.tabs.setCurrentIndex(0)
+    field.setValue(0.10)
+    assert panel.results is None
+    assert not panel.tabs.isTabEnabled(panel.comparison)
+    edits.reset.click()
+    assert edits.description() == 'matches A'
+    assert all(field.value() == 0 for field in edits.alignment.fields.values())
+
+
+@testing.requires_live_window
+def test_drive_uses_alignment_edits_in_b(suspension, monkeypatch):
+    feature, tab, _ = suspension
+    tab.mx5.click()
+    panel = feature.tracklab
+    panel.suspension.setCurrentIndex(1)
+    invalidated = []
+    monkeypatch.setattr(panel.circuit, 'invalidate',
+                        lambda: invalidated.append(panel._drive_setup()[2]))
+    field = panel.tune.alignment.fields['front_camber']
+    field.setValue(-0.35)
+    assert invalidated[-1].front_camber == -0.35
+    assert panel._drive_setup()[2].front_camber == -0.35
+    panel.tune.preset.activated.emit(panel.tune.preset.findText('Same as A'))
+    assert len(invalidated) == 2 and invalidated[-1].front_camber == 0
+    panel.suspension.setCurrentIndex(0)
+    field.setValue(-0.35)
+    assert len(invalidated) == 3
+    assert panel._drive_setup()[2].front_camber == 0
 
 
 @testing.requires_live_window

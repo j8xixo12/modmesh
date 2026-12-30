@@ -44,6 +44,26 @@ def require(test, message):
         raise ValueError(message)
 
 
+def check_launch_state(a, b, *, aligned):
+    """Compare Runner coordinates including shaft twist at launch."""
+    if not aligned:
+        require(np.array_equal(a, b), "initial mechanical state changed")
+        return
+
+    # Alignment changes the rolling speed and axis of each wheel. Explicit
+    # rotors store quaternion rates; scalar wheels store one axial speed.
+    keep = np.ones(a.shape, dtype="bool")
+    bodies = keep[:-20].reshape(-1, 14)
+    if len(bodies) == 16:
+        bodies[-4:, 10:] = False
+    else:
+        require(len(bodies) == 12, "unknown launch state layout")
+        keep[-20:-4:4] = False
+    require(np.isfinite(a).all() and np.isfinite(b).all()
+            and np.allclose(a[keep], b[keep], atol=1e-10, rtol=0),
+            "initial mechanical state changed")
+
+
 def check_clock(s, frames, setup):
     """Reject missing evaluations, skipped commands and wrong clocks."""
     ticks = frames * setup.substeps

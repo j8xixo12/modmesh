@@ -311,9 +311,8 @@ def test_cold_model_and_axle_curves_leave_research_defaults_alone():
     assert m.stations == 3 and m.thermal and m.dry_compound and m.rim
     assert m.effective_radius and m.tire_c == 25 and m.cold_kpa == 200
     assert m.substeps == 24 and not m.schur and not m.scalar
-    assert calibrated.nominal_radii() == (
-        0.3003585869010808, 0.3003585869010808,
-        0.3004117037993763, 0.3004117037993763)
+    radius = 0.3 / math.cos(math.radians(2))
+    assert calibrated.nominal_radii() == pytest.approx((radius,) * 4)
     for front, mu, b in ((True, 1.4953040453097413, 18.64608895605619),
                          (False, 1.5848776381190275, 23.65808163418407)):
         tire = calibrated.tire_spec(front)['curve']
@@ -342,6 +341,22 @@ def test_native_pair_captures_both_holds_and_same_initial_state(tmp_path):
         assert not np.array_equal(a[key], b[key])
     with pytest.raises(InterruptedError):
         calibrated.compare(seg, vehicle.Suspension(), cancel=lambda: True)
+
+
+@pytest.mark.parametrize('field', vehicle.ALIGNMENT_LIMITS)
+def test_alignment_changes_response_with_same_controls(tmp_path, field):
+    rows = list(samples())
+    for row in rows[4:]:
+        row[8] = float(row[8]) - 10
+    seg = logdriver.select(_log(tmp_path, rows), 0, 0.12)
+    a, b = calibrated.compare(seg, vehicle.Suspension(**{field: 0.25}))
+    for key in ('steer_rad', 'throttle', 'brake', 'gear', 'clutch'):
+        np.testing.assert_array_equal(a[key], b[key])
+    for key in ('position_m', 'rpy_rad'):
+        np.testing.assert_array_equal(a[key][0], b[key][0])
+    for car in (a, b):
+        assert abs(car['engine_rpm'][0] - seg.rpm) < 1e-9
+    assert np.max(abs(a['fy_n'] - b['fy_n'])) > 0.01
 
 
 def test_pair_advances_concurrently_and_reports_completed_frames(

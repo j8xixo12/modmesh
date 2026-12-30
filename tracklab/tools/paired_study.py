@@ -75,7 +75,8 @@ def collect(inputs, output, jobs, *, finer=False):
         version=version, host=host_info, jobs=jobs, levels=levels,
         frames=fixed.FRAMES, windows=len(windows),
         order=list(paired.SETTINGS), limits=validation.LIMIT,
-        settings={k: asdict(v) for k, v in paired.SETTINGS.items()},
+        settings={k: paired.rate_settings(v)
+                  for k, v in paired.SETTINGS.items()},
         setups=[configuration(windows[0], n) for n in levels],
         launch_fields=["speed", "rpm"],
         score_first=paired.SCORE.start, primary="rear_load_rms_n",
