@@ -1,15 +1,17 @@
 """Causal driver inputs from a local RaceChrono v3 CAN export."""
 
 import csv
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field, replace
+import hashlib
 import math
 import os
 from pathlib import Path
 
 import numpy as np
 
-from . import calibrated, recording
-from .validation import require
+from . import calibrated, recording, vehicle
+from .telemetry import Telemetry
+from .validation import check_publication, require
 
 
 _RELEASE = recording._RELEASE_US
@@ -67,6 +69,7 @@ class Log:
     stamps: np.ndarray
     stamp_elapsed: np.ndarray
     data: dict
+    _digest: bytes | None = field(default=None, repr=False)
 
     def check_file(self):
         require(self.version == file_version(self.path.stat()),
@@ -98,9 +101,16 @@ def read(path, *, cancel=None):
     path = Path(path)
     rows = []
     start = origin = 0
-    with path.open(encoding='utf-8-sig', newline='') as stream:
+    digest = hashlib.sha256()
+
+    def lines(stream):
+        for n, line in enumerate(stream):
+            digest.update(line.encode('utf-8'))
+            yield line.removeprefix('\ufeff') if n == 0 else line
+
+    with path.open(encoding='utf-8', newline='') as stream:
         version = file_version(os.fstat(stream.fileno()))
-        reader = csv.reader(stream)
+        reader = csv.reader(lines(stream))
         for n, header in enumerate(reader):
             if n % 512 == 0 and cancel and cancel():
                 raise InterruptedError('Loading cancelled')
@@ -152,7 +162,8 @@ def read(path, *, cancel=None):
             zip(cols, matrix[2:], strict=True)}
     for values in (clock, stamps, stamp_elapsed, *data.values()):
         values.flags.writeable = False
-    log = Log(path, version, clock, stamps, stamp_elapsed, data)
+    log = Log(path, version, clock, stamps, stamp_elapsed, data,
+              digest.digest())
     log.check_file()
     return log
 
@@ -166,6 +177,7 @@ class Segment:
     start_us: int
     max_age_us: int
     gear_age_us: int
+    span_us: int | None = None
 
     @property
     def duration(self):
@@ -266,7 +278,111 @@ def select(log, start, length):
         for i, angle, g in zip(rows, np.deg2rad(hand), gear[begin:],
                                strict=True))
     return Segment(speed, rpm, controls, 2 * (first - begin), start,
-                   int(age[begin:].max()), int(gear_age[begin:].max()))
+                   int(age[begin:].max()), int(gear_age[begin:].max()), span)
+
+
+class ACache:
+    """Keep the last successful A for a panel that runs one job at a time."""
+
+    def __init__(self):
+        self._entry = None
+
+
+def _a_key(log, segment, lap):
+    # Loaded Python and native code are scoped to this process. Include the
+    # loaded implementations and the runtime values that configure A.
+    calibration = (calibrated.HAND_ZERO_DEG, calibrated.MU,
+                   calibrated.REAR_OFFSET, calibrated.STIFFNESS)
+    runner = calibrated._TRACK.Runner
+    program = (calibrated.compare, calibrated._Chassis.apply,
+               calibrated._curve, vehicle.build, runner, runner.step)
+    # Compare signed zeros and numeric types as well as numeric values.
+    controls = tuple(repr(sorted(cmd.items())) for cmd in segment.controls)
+    return (log.path.absolute(), log.version, log._digest, repr(lap),
+            segment.start_us, segment.span_us, segment.skip, controls,
+            repr((segment.speed, segment.rpm)), repr(calibrated.MODEL),
+            repr(vehicle.Suspension()), repr(calibration), program,
+            vehicle.PERIOD, _RELEASE)
+
+
+def _advance_b(segment, rates, a, cancel, progress):
+    require(getattr(calibrated._TRACK, 'CALIBRATED_DRIVE', False),
+            'Rebuild the native MX-5 solver for calibrated drive and brakes')
+    require(vehicle.PERIOD == 0.003, 'Expected a 3 ms publication clock')
+    setup = replace(calibrated.MODEL, speed=segment.speed, rpm=segment.rpm)
+    cars = [vehicle.build(setup, suspension=calibrated._Chassis(**asdict(r)))
+            for r in (vehicle.Suspension(), rates)]
+    _, sample = calibrated._check_launch(cars, setup, rates)
+    frames = 2 * len(segment.controls)
+    count = frames - segment.skip + 1
+    record = Telemetry(count)
+    command = {}
+    for frame in range(frames + 1):
+        cancel()
+        if frame:
+            command = segment.controls[(frame - 1) // 2]
+            sample = cars[1].step(**command)
+        check_publication(sample, frame, setup)
+        for key, value in command.items():
+            require(sample[key] == value, f'{key} differs at frame {frame}')
+        if frame >= segment.skip:
+            record.append(sample)
+        if frame % 25 == 0 or frame == frames:
+            progress(frame, frames)
+
+    b = record.arrays()
+    require(len(b['time_s']) == count and
+            all(np.isfinite(v).all() for v in b.values()),
+            'Incomplete or non-finite telemetry')
+    for key in ('time_s', 'steer_rad', 'throttle', 'brake', 'gear', 'clutch'):
+        require(np.array_equal(a[key], b[key]), f'A/B mismatch: {key}')
+    return b
+
+
+def compare(log, segment, rates, *, cache=None, lap=None, cancel=None,
+            progress=None, report=None):
+    """Return calibrated A/B arrays, optionally reusing A in an ``ACache``.
+
+    ``lap`` identifies the selected lap (e.g. a tuple of row bounds).
+    ``report(hit)`` reports the lookup before the first progress update.
+    A failed or cancelled comparison leaves the prior successful A intact.
+    """
+    def check_cancel():
+        if cancel and cancel():
+            raise InterruptedError('Comparison cancelled')
+
+    def update(frame, total):
+        log.check_file()
+        if progress:
+            progress(frame, total)
+
+    check_cancel()
+    log.check_file()
+    key = entry = None
+    if (cache is not None and log._digest is not None
+            and segment.span_us is not None):
+        controls = tuple(dict(cmd) for cmd in segment.controls)
+        segment = replace(segment, controls=controls)
+        key = _a_key(log, segment, lap)
+        entry = cache._entry
+    hit = entry is not None and entry[0] == key
+    if report:
+        report(hit)
+    check_cancel()
+    if hit:
+        a = entry[1]
+        b = _advance_b(segment, rates, a, check_cancel, update)
+        pair = {name: v.copy() for name, v in a.items()}, b
+    else:
+        pair = calibrated.compare(segment, rates, cancel=cancel,
+                                  progress=update)
+        if key is not None:
+            entry = key, {name: v.copy() for name, v in pair[0].items()}
+    check_cancel()
+    log.check_file()
+    if not hit and key is not None:
+        cache._entry = entry
+    return pair
 
 
 def wheel_stats(speeds):
@@ -278,7 +394,7 @@ def wheel_stats(speeds):
                 wheel_max=values.max(axis=1))
 
 
-def overlays(log, segment):
+def overlays(log, segment, *, inputs=False):
     """Interpolate optional observations for display after forward solving."""
     count = 2 * len(segment.controls) - segment.skip + 1
     ticks = segment.start_us + np.arange(count, dtype='int64') * (
@@ -302,6 +418,20 @@ def overlays(log, segment):
         return np.interp(times, clock[sl], values)
 
     measured = {}
+    if inputs:
+        rows = clock.searchsorted(ticks, side='right') - 1
+        measured['steering_wheel'] = (calibrated.HAND_ZERO_DEG -
+                                      log.data['steering_angle'][rows])
+        measured['throttle'] = log.data['accelerator_pos'][rows]
+        measured['pedal'] = log.data['brake_pos'][rows]
+        measured['clutch'] = 100 - log.data['clutch_pos'][rows]
+        gear = log.data['gear']
+        valid = np.flatnonzero(gear == np.rint(gear))
+        if len(valid):
+            last = valid.searchsorted(rows, side='right') - 1
+            chosen = valid[last.clip(min=0)]
+            fresh = (last >= 0) & (ticks - clock[chosen] <= _GEAR_AGE)
+            measured['gear'] = np.where(fresh, gear[chosen], np.nan)
     for key, name, scale in (('speed', 'speed', 3.6), ('rpm', 'rpm', 1),
                              ('yaw_rate', 'yaw_rate', 1),
                              ('lateral_acc', 'specific_y', 1),
