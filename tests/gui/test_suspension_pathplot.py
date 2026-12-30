@@ -123,9 +123,9 @@ def test_zoom_is_cursor_anchored_and_double_click_fits(plot):
     image = _render(plot)
     assert image.pixelColor(amber.toPoint()).name() == "#ffbd75"
     assert image.pixelColor(zoomed.toPoint() + QPoint(6, 0)).name() == (
-        "#59d6c0")
+        "#70baff")
     assert image.pixelColor(zoomed.toPoint() + QPoint(30, 0)).name() == (
-        "#59d6c0")
+        "#70baff")
     QTest.mouseDClick(plot, Qt.MouseButton.LeftButton, pos=start.toPoint())
     assert zoomed.y() - _sample_position(plot, 8700, 1).y() < 1
 
@@ -138,7 +138,7 @@ def test_coincident_markers_and_lines_and_invalid_replacement(plot):
     center = _sample_position(plot, 4).toPoint()
     image = _render(plot)
     assert image.pixelColor(center).name() == "#ffbd75"
-    assert image.pixelColor(center + QPoint(6, 0)).name() == "#59d6c0"
+    assert image.pixelColor(center + QPoint(6, 0)).name() == "#70baff"
     gray = image.pixelColor(center + QPoint(10, 0))
     assert (gray.red(), gray.green(), gray.blue()) == pytest.approx(
         (146, 158, 170), abs=20
@@ -160,7 +160,7 @@ def test_coincident_markers_and_lines_and_invalid_replacement(plot):
         image.pixelColor(x, int(end.y())).name()
         for x in range(int(end.x()) - 50, int(end.x()) - 15)
     }
-    assert {"#59d6c0", "#ffbd75"} <= colors
+    assert {"#70baff", "#ffbd75"} <= colors
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4 tw=79:
